@@ -15,7 +15,7 @@
     "fs:allow-exists",
     {
       "identifier": "fs:scope",
-      "allow": [{ "path": "**" }]
+      "allow": [{ "path": "$APPCACHE/**" }]
     }
   ]
 }

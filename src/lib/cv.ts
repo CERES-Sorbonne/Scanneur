@@ -1,19 +1,30 @@
-import cv from "@techstark/opencv-js";
+import cvModule from "@techstark/opencv-js";
 
-// opencv.js loads its wasm asynchronously. This resolves once the runtime is
-// ready so callers can safely use cv.Mat and friends. Shared singleton promise.
-let readyPromise: Promise<typeof cv> | null = null;
+type Cv = typeof cvModule;
 
-export function loadCv(): Promise<typeof cv> {
+// Live binding updated once the runtime is ready. Use loadCv() to await readiness.
+export let cv: Cv = cvModule;
+
+let readyPromise: Promise<Cv> | null = null;
+
+// opencv-js v5 may expose the module as a Promise, as an already-initialized
+// object, or as an object that fires onRuntimeInitialized. Normalize all three.
+export function loadCv(): Promise<Cv> {
   if (readyPromise) return readyPromise;
-  readyPromise = new Promise((resolve) => {
-    if ((cv as any).Mat) {
-      resolve(cv);
-      return;
+  readyPromise = (async () => {
+    const m = cvModule as any;
+    let resolved: Cv;
+    if (m instanceof Promise) {
+      resolved = await m;
+    } else if (m.Mat) {
+      resolved = m;
+    } else {
+      resolved = await new Promise<Cv>((resolve) => {
+        m.onRuntimeInitialized = () => resolve(m);
+      });
     }
-    (cv as any).onRuntimeInitialized = () => resolve(cv);
-  });
+    cv = resolved;
+    return resolved;
+  })();
   return readyPromise;
 }
-
-export { cv };

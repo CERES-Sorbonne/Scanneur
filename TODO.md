@@ -1,0 +1,3 @@
+- l'export est vraiment très lent
+- afficher des erreurs directement dans l'interface si jamais il y en a
+- mettre des icones pour ouvrir projet / sauvegarder projet

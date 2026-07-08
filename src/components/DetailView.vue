@@ -15,6 +15,8 @@ const natH = ref(0);
 const paneW = ref(0);
 const paneH = ref(0);
 const dragging = ref(-1);
+type DragMode = "corner" | "move" | "create";
+let mode: DragMode | null = null;
 
 const activeIndex = computed(() =>
   keptItems.value.findIndex((i) => i.id === activeItem.value?.id),
@@ -61,23 +63,118 @@ function onImgLoad() {
   }
 }
 
-function startDrag(i: number, e: PointerEvent) {
-  e.preventDefault();
-  dragging.value = i;
-}
-
-function onPointerMove(e: PointerEvent) {
-  if (dragging.value < 0 || !leftPane.value || !activeItem.value?.corners) return;
-  const rect = leftPane.value.getBoundingClientRect();
-  const x = (e.clientX - rect.left - fit.value.ox) / fit.value.s;
-  const y = (e.clientY - rect.top - fit.value.oy) / fit.value.s;
-  activeItem.value.corners[dragging.value] = {
-    x: Math.min(Math.max(x, 0), natW.value),
-    y: Math.min(Math.max(y, 0), natH.value),
+// Pointer position in image coordinates, unclamped.
+function toImage(e: PointerEvent): Point {
+  const rect = leftPane.value!.getBoundingClientRect();
+  return {
+    x: (e.clientX - rect.left - fit.value.ox) / fit.value.s,
+    y: (e.clientY - rect.top - fit.value.oy) / fit.value.s,
   };
 }
 
+function clampToImage(p: Point): Point {
+  return {
+    x: Math.min(Math.max(p.x, 0), natW.value),
+    y: Math.min(Math.max(p.y, 0), natH.value),
+  };
+}
+
+// Ray casting, works for any quad shape the corners may have taken.
+function inside(p: Point, poly: Point[]) {
+  let hit = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const a = poly[i];
+    const b = poly[j];
+    if (
+      a.y > p.y !== b.y > p.y &&
+      p.x < ((b.x - a.x) * (p.y - a.y)) / (b.y - a.y) + a.x
+    )
+      hit = !hit;
+  }
+  return hit;
+}
+
+function rectFrom(a: Point, b: Point): [Point, Point, Point, Point] {
+  const x0 = Math.min(a.x, b.x);
+  const x1 = Math.max(a.x, b.x);
+  const y0 = Math.min(a.y, b.y);
+  const y1 = Math.max(a.y, b.y);
+  return [
+    { x: x0, y: y0 },
+    { x: x1, y: y0 },
+    { x: x1, y: y1 },
+    { x: x0, y: y1 },
+  ];
+}
+
+function startDrag(i: number, e: PointerEvent) {
+  e.preventDefault();
+  mode = "corner";
+  dragging.value = i;
+}
+
+let last: Point = { x: 0, y: 0 };
+let anchor: Point = { x: 0, y: 0 };
+let snapshot: [Point, Point, Point, Point] | null = null;
+
+// Inside the quad: move it whole. Outside: rubber-band a fresh rectangle.
+function startOverlayDrag(e: PointerEvent) {
+  if (!leftPane.value || !activeItem.value?.corners) return;
+  e.preventDefault();
+  const p = toImage(e);
+  snapshot = [...activeItem.value.corners] as [Point, Point, Point, Point];
+  if (inside(p, activeItem.value.corners)) {
+    mode = "move";
+    last = p;
+  } else {
+    mode = "create";
+    anchor = clampToImage(p);
+  }
+}
+
+function onPointerMove(e: PointerEvent) {
+  if (!mode || !leftPane.value || !activeItem.value?.corners) return;
+  const item = activeItem.value;
+
+  if (mode === "corner") {
+    item.corners![dragging.value] = clampToImage(toImage(e));
+    return;
+  }
+
+  if (mode === "create") {
+    item.corners = rectFrom(anchor, clampToImage(toImage(e)));
+    return;
+  }
+
+  // Move: clamp the delta so the whole quad stays inside the image.
+  const p = toImage(e);
+  const xs = item.corners!.map((c) => c.x);
+  const ys = item.corners!.map((c) => c.y);
+  const dx = Math.min(
+    Math.max(p.x - last.x, -Math.min(...xs)),
+    natW.value - Math.max(...xs),
+  );
+  const dy = Math.min(
+    Math.max(p.y - last.y, -Math.min(...ys)),
+    natH.value - Math.max(...ys),
+  );
+  item.corners = item.corners!.map((c) => ({ x: c.x + dx, y: c.y + dy })) as [
+    Point,
+    Point,
+    Point,
+    Point,
+  ];
+  last = { x: last.x + dx, y: last.y + dy };
+}
+
 function endDrag() {
+  // A plain click outside must not collapse the selection to a dot.
+  if (mode === "create" && snapshot && activeItem.value?.corners) {
+    const [tl, , br] = activeItem.value.corners;
+    if (br.x - tl.x < 4 || br.y - tl.y < 4) activeItem.value.corners = snapshot;
+  }
+  mode = null;
+  snapshot = null;
   dragging.value = -1;
 }
 
@@ -210,7 +307,8 @@ onUnmounted(() => {
     <div class="panes">
       <div ref="leftPane" class="pane">
         <img ref="imgEl" :src="originalUrl" :alt="activeItem.filename" @load="onImgLoad" />
-        <svg v-if="screenCorners.length === 4" class="overlay">
+        <svg v-if="screenCorners.length === 4" class="overlay" @pointerdown="startOverlayDrag">
+          <rect class="hit" x="0" y="0" width="100%" height="100%" />
           <polygon :points="polygon" />
           <circle
             v-for="(p, i) in screenCorners"
@@ -218,7 +316,7 @@ onUnmounted(() => {
             :cx="p.x"
             :cy="p.y"
             r="8"
-            @pointerdown="startDrag(i, $event)"
+            @pointerdown.stop="startDrag(i, $event)"
           />
         </svg>
       </div>
@@ -315,10 +413,15 @@ onUnmounted(() => {
   width: 100%;
   height: 100%;
 }
+.overlay .hit {
+  fill: transparent;
+  cursor: crosshair;
+}
 .overlay polygon {
   fill: rgba(47, 111, 235, 0.12);
   stroke: var(--accent);
   stroke-width: 2;
+  cursor: move;
 }
 .overlay circle {
   fill: #fff;

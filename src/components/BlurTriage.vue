@@ -41,6 +41,16 @@ function onThreshold(e: Event) {
         />
         <span class="val">{{ gallery.blurThreshold }}</span>
       </label>
+      <label class="size">
+        Taille
+        <input
+          type="range"
+          min="100"
+          max="400"
+          step="20"
+          v-model.number="gallery.thumbSize"
+        />
+      </label>
       <div class="spacer"></div>
       <button class="btn primary" @click="gallery.view = 'grid'">
         Continuer vers le traitement
@@ -55,7 +65,13 @@ function onThreshold(e: Event) {
     <div v-if="blurry.length === 0" class="empty">
       Aucune image floue avec ce seuil.
     </div>
-    <div v-else class="grid">
+    <div
+      v-else
+      class="grid"
+      :style="{
+        gridTemplateColumns: `repeat(auto-fill, minmax(${gallery.thumbSize}px, 1fr))`,
+      }"
+    >
       <label v-for="item in blurry" :key="item.id" class="cell">
         <div class="thumb">
           <img
@@ -92,7 +108,8 @@ function onThreshold(e: Event) {
   font-size: 13px;
   color: var(--text);
 }
-.threshold {
+.threshold,
+.size {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -132,7 +149,6 @@ function onThreshold(e: Event) {
 
 .grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
   gap: 14px;
 }
 .cell {

@@ -110,6 +110,10 @@ export interface ImageItem {
   isBlurry: boolean;
   ignored: boolean;
   corners: [Point, Point, Point, Point] | null;
+  // Index into DETECT_PRESETS of the preset that produced the current corners,
+  // or null when they were set manually, reset, or auto-detected. Drives the
+  // highlighted preset button in the detail view.
+  presetIndex: number | null;
   params: ProcessParams;
   status: ImageStatus;
 }

@@ -1,6 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
-import { activeItem, closeDetail, keptItems, refreshProcessed, stepDetail } from "../lib/store";
+import {
+  activeItem,
+  applyPresetToOthers,
+  closeDetail,
+  keptItems,
+  refreshProcessed,
+  stepDetail,
+} from "../lib/store";
 import { detectItem, processPreview } from "../lib/processing";
 import { readFileBytes } from "../lib/thumbnails";
 import { DETECT_PRESETS } from "../lib/types";
@@ -135,6 +142,8 @@ function startOverlayDrag(e: PointerEvent) {
 function onPointerMove(e: PointerEvent) {
   if (!mode || !leftPane.value || !activeItem.value?.corners) return;
   const item = activeItem.value;
+  // Any manual manipulation detaches the corners from the preset that made them.
+  item.presetIndex = null;
 
   if (mode === "corner") {
     item.corners![dragging.value] = clampToImage(toImage(e));
@@ -179,12 +188,35 @@ function endDrag() {
 }
 
 function resetCorners() {
-  if (activeItem.value) activeItem.value.corners = fullRect();
+  if (activeItem.value) {
+    activeItem.value.corners = fullRect();
+    activeItem.value.presetIndex = null;
+  }
 }
 
 const presets = DETECT_PRESETS;
+
+// Icon markup per preset (keyed by name), so the preset buttons read as icons
+// while the text "Appliquer aux autres images" button stays clearly distinct.
+// couleur: droplet. Stricte: tight crop corners. Standard: document.
+// Permissive: expand. Rectangle: plain rectangle.
+const presetIcons: Record<string, string> = {
+  "Document (couleur)": '<path d="M12 3s6 6 6 10a6 6 0 0 1-12 0c0-4 6-10 6-10z" />',
+  "Stricte":
+    '<path d="M4 8V4h4" /><path d="M20 8V4h-4" /><path d="M4 16v4h4" /><path d="M20 16v4h-4" />',
+  "Standard": '<path d="M6 3h9l3 3v15H6z" /><path d="M15 3v3h3" />',
+  "Permissive":
+    '<path d="M4 9V4h5" /><path d="M20 15v5h-5" /><path d="M4 4l6 6" /><path d="M20 20l-6-6" />',
+  "Rectangle": '<rect x="4" y="6" width="16" height="12" rx="1" />',
+};
+
 const detecting = ref(-1);
 const detectMsg = ref("");
+const otherCount = computed(() =>
+  keptItems.value.filter(
+    (i) => i.id !== activeItem.value?.id && i.status !== "error",
+  ).length,
+);
 
 // Try one detection preset; keep manual edits possible afterwards.
 async function tryDetect(index: number) {
@@ -194,10 +226,34 @@ async function tryDetect(index: number) {
   detectMsg.value = "";
   try {
     const corners = await detectItem(item, presets[index].opts);
-    if (corners) item.corners = corners;
-    else detectMsg.value = "Aucun contour trouve";
+    if (corners) {
+      item.corners = corners;
+      item.presetIndex = index;
+    } else {
+      detectMsg.value = "Aucun contour trouve";
+    }
   } catch (e) {
     console.error("detect failed", e);
+    detectMsg.value = "Echec de la detection";
+  } finally {
+    detecting.value = -1;
+  }
+}
+
+// One-shot: replay the current image's selected preset over every other kept
+// image. Explicit, so switching an image to a different preset never disturbs
+// the rest until the user asks for it.
+async function applyCurrentToOthers() {
+  const item = activeItem.value;
+  if (!item || item.presetIndex === null) return;
+  const index = item.presetIndex;
+  detecting.value = index;
+  detectMsg.value = "";
+  try {
+    const failed = await applyPresetToOthers(index, item.id);
+    if (failed) detectMsg.value = `${failed} image(s) sans contour`;
+  } catch (e) {
+    console.error("apply preset failed", e);
     detectMsg.value = "Echec de la detection";
   } finally {
     detecting.value = -1;
@@ -328,17 +384,42 @@ onUnmounted(() => {
 
     <footer class="controls">
       <div class="detect">
-        <span class="lbl">Detection auto</span>
+        <span class="lbl">Présets de recadrage</span>
         <button
           v-for="(p, i) in presets"
           :key="p.name"
-          class="btn"
+          class="btn icon-btn"
+          :class="{ active: activeItem.presetIndex === i }"
           :disabled="detecting >= 0"
+          :title="p.name"
           @click="tryDetect(i)"
         >
-          {{ detecting === i ? "..." : p.name }}
+          <span v-if="detecting === i">...</span>
+          <svg
+            v-else
+            class="ic"
+            viewBox="0 0 24 24"
+            width="16"
+            height="16"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            v-html="presetIcons[p.name]"
+          ></svg>
         </button>
-        <button class="btn" @click="resetCorners">Pleine image</button>
+        <button class="btn" :disabled="detecting >= 0" @click="resetCorners">Pleine image</button>
+        <button
+          class="btn"
+          :disabled="detecting >= 0 || otherCount === 0 || activeItem.presetIndex === null"
+          :title="activeItem.presetIndex === null
+            ? 'Choisissez d\'abord un preset'
+            : `Appliquer ce preset aux ${otherCount} autres images`"
+          @click="applyCurrentToOthers"
+        >
+          Appliquer aux autres images
+        </button>
         <span v-if="detectMsg" class="msg">{{ detectMsg }}</span>
       </div>
       <label class="ctl">
@@ -469,6 +550,20 @@ onUnmounted(() => {
 }
 .btn:hover:not(:disabled) {
   border-color: var(--accent);
+}
+.btn.active {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #fff;
+}
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 8px;
+}
+.icon-btn .ic {
+  display: block;
 }
 .btn:disabled {
   opacity: 0.5;

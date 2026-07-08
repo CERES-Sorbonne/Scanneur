@@ -19,6 +19,8 @@ const progress = computed(() => {
     return { label: "Traitement", done: gallery.processDone, total: gallery.processTotal };
   if (gallery.exporting)
     return { label: "Export", done: gallery.exportDone, total: gallery.exportTotal };
+  if (gallery.applying)
+    return { label: "Application du preset", done: gallery.applyDone, total: gallery.applyTotal };
   return null;
 });
 const progressPct = computed(() =>

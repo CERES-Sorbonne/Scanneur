@@ -1,10 +1,12 @@
 import { computed, reactive } from "vue";
 import { join } from "@tauri-apps/api/path";
 import type { ImageItem, ImageStatus } from "./types";
+import { DETECT_PRESETS } from "./types";
 import { scanFolder } from "./files";
 import { copyFile, ensureThumbnail, readFileBytes, writeFileBytes } from "./thumbnails";
 import {
   blurItem,
+  detectItem,
   exportImageToFile,
   mapLimit,
   POOL_SIZE,
@@ -23,12 +25,15 @@ export const gallery = reactive<{
   analyzing: boolean;
   processing: boolean;
   exporting: boolean;
+  applying: boolean;
   exportDone: number;
   exportTotal: number;
   analyzeDone: number;
   analyzeTotal: number;
   processDone: number;
   processTotal: number;
+  applyDone: number;
+  applyTotal: number;
   processed: boolean;
 }>({
   folder: null,
@@ -43,12 +48,15 @@ export const gallery = reactive<{
   analyzing: false,
   processing: false,
   exporting: false,
+  applying: false,
   exportDone: 0,
   exportTotal: 0,
   analyzeDone: 0,
   analyzeTotal: 0,
   processDone: 0,
   processTotal: 0,
+  applyDone: 0,
+  applyTotal: 0,
   // True once a processing pass has been launched, gates the export button.
   processed: false,
 });
@@ -98,6 +106,7 @@ function makeItem(path: string, filename: string, mtime: number): ImageItem {
     isBlurry: false,
     ignored: false,
     corners: null,
+    presetIndex: null,
     params: { binarize: 50, brightness: 0, contrast: 0, bw: false },
     status: "pending",
   };
@@ -237,6 +246,42 @@ export async function refreshProcessed(item: ImageItem): Promise<void> {
   }
 }
 
+// Runs one detection preset over every other kept image, so a preset that crops
+// the current scan correctly can be propagated to the rest of the batch. Images
+// where nothing is found keep their existing corners; the count is returned so
+// the caller can report them. Already-processed thumbnails are regenerated.
+export async function applyPresetToOthers(
+  index: number,
+  exceptId: string,
+): Promise<number> {
+  const opts = DETECT_PRESETS[index].opts;
+  const todo = keptItems.value.filter(
+    (i) => i.id !== exceptId && i.status !== "error",
+  );
+  gallery.applying = true;
+  gallery.applyTotal = todo.length;
+  gallery.applyDone = 0;
+  let failed = 0;
+  await mapLimit(todo, POOL_SIZE, async (item) => {
+    try {
+      const corners = await detectItem(item, opts);
+      if (corners) {
+        item.corners = corners;
+        item.presetIndex = index;
+        await refreshProcessed(item);
+      } else {
+        failed++;
+      }
+    } catch (e) {
+      console.error("apply preset failed", item.path, e);
+      failed++;
+    }
+    gallery.applyDone++;
+  });
+  gallery.applying = false;
+  return failed;
+}
+
 function toJpgName(name: string): string {
   return `${name.replace(/\.[^.]+$/, "")}.jpg`;
 }
@@ -281,6 +326,7 @@ function plainItem(it: ImageItem): ImageItem {
     corners: it.corners
       ? (it.corners.map((p) => ({ x: p.x, y: p.y })) as ImageItem["corners"])
       : null,
+    presetIndex: it.presetIndex ?? null,
     params: { ...it.params },
     status: it.status,
   };

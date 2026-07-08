@@ -18,12 +18,16 @@ jobs:
         include:
           - platform: macos-latest
             target: aarch64-apple-darwin
+            label: macos-arm64
           - platform: macos-latest
             target: x86_64-apple-darwin
+            label: macos-x64
           - platform: ubuntu-22.04
             target: ""
+            label: linux-x64
           - platform: windows-latest
             target: ""
+            label: windows-x64
 
     runs-on: ${{ matrix.platform }}
     steps:
@@ -53,14 +57,40 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Build and release
+      - name: Build Tauri app
+        id: tauri
         uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tagName: v${{ inputs.version }}
-          releaseName: "Scanneur v${{ inputs.version }}"
-          releaseBody: "Voir les fichiers ci-dessous pour télécharger l'application."
-          releaseDraft: true
-          prerelease: false
           args: ${{ matrix.target != '' && format('--target {0}', matrix.target) || '' }}
+
+      - name: Stage renamed artifacts
+        shell: bash
+        env:
+          ARTIFACTS: ${{ steps.tauri.outputs.artifactPaths }}
+          VERSION: ${{ inputs.version }}
+          LABEL: ${{ matrix.label }}
+        run: |
+          node <<'EOF'
+          const fs = require('fs');
+          const path = require('path');
+          const paths = JSON.parse(process.env.ARTIFACTS);
+          const { VERSION, LABEL } = process.env;
+          const exts = ['.deb', '.rpm', '.AppImage', '.dmg', '.msi', '.exe'];
+          fs.mkdirSync('dist-release', { recursive: true });
+          for (const p of paths) {
+            const ext = exts.find((e) => p.endsWith(e));
+            if (!ext) continue;
+            const dest = path.join('dist-release', `Scanneur-${VERSION}-${LABEL}${ext}`);
+            fs.copyFileSync(p, dest);
+            console.log(`${p} -> ${dest}`);
+          }
+          EOF
+
+      - name: Upload to release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ inputs.version }}
+          name: "Scanneur v${{ inputs.version }}"
+          body: "Voir les fichiers ci-dessous pour télécharger l'application."
+          draft: true
+          files: dist-release/*

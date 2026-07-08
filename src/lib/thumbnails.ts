@@ -17,10 +17,14 @@ async function thumbDir(): Promise<string> {
   return cacheDirPromise;
 }
 
+// Bumped whenever the rendering pipeline changes in a way that makes already
+// cached images wrong. v2: EXIF orientation is now applied at decode time.
+const CACHE_VERSION = 2;
+
 // Stable cache key from arbitrary parts (path, mtime, params...). Editing the
 // source or its params changes the key, invalidating the cached image.
 export function hashKey(...parts: unknown[]): string {
-  const s = parts.join(":");
+  const s = [CACHE_VERSION, ...parts].join(":");
   let h = 0;
   for (let i = 0; i < s.length; i++) {
     h = (Math.imul(31, h) + s.charCodeAt(i)) | 0;
@@ -61,7 +65,11 @@ export async function copyFile(src: string, dst: string): Promise<void> {
 // grid. Blob URL stays same-origin so the canvas is not tainted.
 async function makeThumbBlob(srcPath: string): Promise<Blob> {
   const buf = await readFileBytes(srcPath);
-  const bmp = await createImageBitmap(new Blob([buf]));
+  // from-image explicitly: the default differs across WebView engines, and the
+  // thumbnail must match the EXIF-oriented pixels the Rust decoder produces.
+  const bmp = await createImageBitmap(new Blob([buf]), {
+    imageOrientation: "from-image",
+  });
   const scale = Math.min(1, THUMB_MAX / Math.max(bmp.width, bmp.height));
   const w = Math.round(bmp.width * scale);
   const h = Math.round(bmp.height * scale);

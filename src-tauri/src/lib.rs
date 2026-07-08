@@ -29,14 +29,28 @@ fn copy_file(src: String, dst: String) -> Result<(), String> {
     std::fs::copy(&src, &dst).map(|_| ()).map_err(|e| e.to_string())
 }
 
-// Synchronous decode worker: returns the header + RGBA payload as a byte buffer.
-fn decode_rgba_inner(path: String, max_dim: u32) -> Result<Vec<u8>, String> {
-    let img = image::ImageReader::open(&path)
+// Decodes an image and applies its EXIF orientation, so the pixel buffer matches
+// what the WebView shows in an <img> (browsers honour the EXIF tag). Without this
+// a portrait photo tagged "rotate 90" decodes landscape here, and the corners the
+// user drew on the upright preview land in a rotated coordinate space: the crop
+// and the export come out wrong.
+fn open_image(path: &str) -> Result<image::DynamicImage, String> {
+    use image::ImageDecoder;
+    let mut decoder = image::ImageReader::open(path)
         .map_err(|e| e.to_string())?
         .with_guessed_format()
         .map_err(|e| e.to_string())?
-        .decode()
+        .into_decoder()
         .map_err(|e| e.to_string())?;
+    let orientation = decoder.orientation().map_err(|e| e.to_string())?;
+    let mut img = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
+    img.apply_orientation(orientation);
+    Ok(img)
+}
+
+// Synchronous decode worker: returns the header + RGBA payload as a byte buffer.
+fn decode_rgba_inner(path: String, max_dim: u32) -> Result<Vec<u8>, String> {
+    let img = open_image(&path)?;
     let orig_w = img.width();
     let orig_h = img.height();
     let scaled = if max_dim > 0 && orig_w.max(orig_h) > max_dim {
@@ -96,13 +110,7 @@ fn export_image_inner(
     use image::{GrayImage, Luma, Rgb, RgbImage};
     use imageproc::geometric_transformations::{warp_into, Interpolation, Projection};
 
-    let img = image::ImageReader::open(&path)
-        .map_err(|e| e.to_string())?
-        .with_guessed_format()
-        .map_err(|e| e.to_string())?
-        .decode()
-        .map_err(|e| e.to_string())?;
-    let src = img.to_rgb8();
+    let src = open_image(&path)?.to_rgb8();
     let (w, h) = (src.width() as f64, src.height() as f64);
 
     let quad = corners.unwrap_or([[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]]);

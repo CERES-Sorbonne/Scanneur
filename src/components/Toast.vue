@@ -4,8 +4,15 @@ import { toasts, dismissToast } from "../lib/toast";
 
 <template>
   <div class="toasts">
-    <div v-for="t in toasts" :key="t.id" class="toast">
-      <span class="toast-msg">{{ t.message }}</span>
+    <div v-for="t in toasts" :key="t.id" class="toast" :class="t.level">
+      <div class="toast-msg">
+        <strong>{{ t.kind }}</strong>
+        <span v-if="t.files.length">
+          ({{ t.files.length }} fichier{{ t.files.length > 1 ? "s" : "" }}) :
+          {{ t.files.slice(0, 3).join(", ") }}<template v-if="t.files.length > 3">, ...</template>
+        </span>
+        <div v-if="t.reason" class="toast-reason" :title="t.reason">{{ t.reason }}</div>
+      </div>
       <button class="toast-close" @click="dismissToast(t.id)" title="Fermer">
         &times;
       </button>
@@ -27,7 +34,7 @@ import { toasts, dismissToast } from "../lib/toast";
 
 .toast {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 10px;
   padding: 10px 12px;
   background: #fdecea;
@@ -38,8 +45,24 @@ import { toasts, dismissToast } from "../lib/toast";
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15);
 }
 
+.toast.success {
+  background: #e8f5e9;
+  border-color: #a5d6a7;
+  color: #1b5e20;
+}
+
 .toast-msg {
   flex: 1;
+  min-width: 0;
+}
+
+.toast-reason {
+  margin-top: 2px;
+  font-size: 12px;
+  opacity: 0.8;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .toast-close {

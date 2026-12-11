@@ -1,38 +1,95 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { loadCv } from "./lib/cv";
-import { gallery, loadFolder, processAll, blurryCount, detectBlur, exportAll, toProcessCount, openTriage, saveProject, openProject } from "./lib/store";
+import { gallery, keptItems, loadFolder, processAll, blurryCount, detectBlur, exportAll, toProcessCount, openTriage, saveProject, openProject, setUniformAll, reviewStats } from "./lib/store";
+import type { Uniform } from "./lib/types";
+import { crop, importModel, listModels, removeModel } from "./lib/processing";
 import GalleryGrid from "./components/GalleryGrid.vue";
 import BlurTriage from "./components/BlurTriage.vue";
 import DetailView from "./components/DetailView.vue";
 import Toast from "./components/Toast.vue";
-import { pushError } from "./lib/toast";
+import { pushError, pushSuccess, reportError } from "./lib/toast";
 
-const cvReady = ref(false);
+onMounted(() => {
+  listModels().catch((e) => reportError("Lecture des modeles YOLO impossible", e));
+  window.addEventListener("keydown", onSaveKey);
+});
+onUnmounted(() => window.removeEventListener("keydown", onSaveKey));
+
+const busy = computed(
+  () => gallery.analyzing || gallery.processing || gallery.exporting || gallery.applying,
+);
+
+// Mode shared by every kept image, or "mixed" when they differ.
+const uniformMode = computed(() => {
+  const modes = new Set(keptItems.value.map((i) => i.params.uniform ?? "none"));
+  return modes.size === 1 ? [...modes][0] : "mixed";
+});
+
+async function onUniformChange(e: Event) {
+  const select = e.target as HTMLSelectElement;
+  const mode = select.value as Uniform;
+  select.value = uniformMode.value;
+  await setUniformAll(mode);
+}
+
+const IMPORT = "__import";
+
+// Picking a model only changes the automatic crop of images that have no zones
+// yet; the detail view applies it to the current image and to the others.
+async function onCropChange(e: Event) {
+  const select = e.target as HTMLSelectElement;
+  const value = select.value;
+  if (value === IMPORT) {
+    try {
+      const src = await open({
+        multiple: false,
+        filters: [{ name: "Modele YOLO", extensions: ["onnx", "pt"] }],
+      });
+      if (typeof src === "string") crop.model = (await importModel(src)).path;
+    } catch (err) {
+      reportError("Import du modele impossible", err);
+    }
+  } else {
+    crop.model = value || null;
+  }
+  select.value = crop.model ?? "";
+}
+
+async function dropModel() {
+  if (!crop.model) return;
+  try {
+    await removeModel(crop.model);
+    crop.model = null;
+  } catch (e) {
+    reportError("Suppression du modele impossible", e);
+  }
+}
 
 // The single running long task, for the progress bar under the toolbar.
 const progress = computed(() => {
   if (gallery.analyzing)
     return { label: "Analyse du flou", done: gallery.analyzeDone, total: gallery.analyzeTotal };
   if (gallery.processing)
-    return { label: "Traitement", done: gallery.processDone, total: gallery.processTotal };
+    return { label: gallery.processLabel, done: gallery.processDone, total: gallery.processTotal };
   if (gallery.exporting)
     return { label: "Export", done: gallery.exportDone, total: gallery.exportTotal };
   if (gallery.applying)
-    return { label: "Application du preset", done: gallery.applyDone, total: gallery.applyTotal };
+    return { label: gallery.applyLabel, done: gallery.applyDone, total: gallery.applyTotal };
   return null;
 });
+// Green: opened individually; orange: only cropped by a preset.
+const review = computed(() => {
+  const { viewed, cropped, total } = reviewStats.value;
+  const pct = (n: number) => (total ? (n / total) * 100 : 0);
+  return { viewed: pct(viewed), cropped: pct(cropped) };
+});
+
 const progressPct = computed(() =>
   progress.value && progress.value.total
     ? Math.round((progress.value.done / progress.value.total) * 100)
     : 0,
 );
-
-onMounted(async () => {
-  await loadCv();
-  cvReady.value = true;
-});
 
 async function openFolder() {
   try {
@@ -65,14 +122,31 @@ async function exportWith(fullRes: boolean) {
 
 const PROJECT_FILTER = [{ name: "Projet Scanneur", extensions: ["scanproj"] }];
 
-async function saveProjectFile() {
+// Without `saveAs`, overwrites the current project file when there is one.
+async function saveProjectFile(saveAs = true) {
+  if (gallery.items.length === 0) return;
   try {
-    const path = await save({ filters: PROJECT_FILTER, defaultPath: "projet.scanproj" });
-    if (path) await saveProject(path);
+    const path =
+      !saveAs && gallery.projectPath
+        ? gallery.projectPath
+        : await save({
+            filters: PROJECT_FILTER,
+            defaultPath: gallery.projectPath ?? "projet.scanproj",
+          });
+    if (!path) return;
+    await saveProject(path);
+    pushSuccess("Projet sauvegarde", path.split(/[\\/]/).pop());
   } catch (e) {
     pushError("Impossible de sauvegarder le projet");
     console.error("save project failed", e);
   }
+}
+
+// Ctrl+S saves in place, Ctrl+Shift+S always asks for a file.
+function onSaveKey(e: KeyboardEvent) {
+  if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== "s") return;
+  e.preventDefault();
+  if (!e.repeat) saveProjectFile(e.shiftKey);
 }
 
 async function openProjectFile() {
@@ -104,7 +178,7 @@ async function openProjectFile() {
       </button>
       <button
         class="btn icon-btn"
-        @click="saveProjectFile"
+        @click="saveProjectFile()"
         :disabled="gallery.items.length === 0"
         title="Sauvegarder le projet"
       >
@@ -124,15 +198,51 @@ async function openProjectFile() {
       </button>
       <button
         class="btn"
-        @click="processAll"
+        @click="processAll()"
         :disabled="gallery.items.length === 0 || gallery.analyzing || gallery.processing || gallery.view === 'triage'"
       >
         {{ gallery.processing ? "Traitement..." : `Traiter ${toProcessCount()} images` }}
       </button>
+      <label class="crop" title="Recadrage automatique des images qui n'ont pas encore de zone">
+        Recadrage
+        <select :value="crop.model ?? ''" :disabled="busy" @change="onCropChange">
+          <option value="">Classique</option>
+          <option v-for="m in crop.models" :key="m.path" :value="m.path">
+            YOLO : {{ m.name }}
+          </option>
+          <option :value="IMPORT">Importer un modele YOLO (.onnx)...</option>
+        </select>
+      </label>
+      <label v-if="crop.model" class="crop" title="Garder toutes les detections (planches de photos)">
+        <input type="checkbox" v-model="crop.multi" :disabled="busy" />
+        Plusieurs zones
+      </label>
+      <button
+        v-if="crop.model"
+        class="btn icon-btn"
+        title="Retirer ce modele de la liste"
+        :disabled="busy"
+        @click="dropModel"
+      >
+        &times;
+      </button>
+      <label
+        class="crop"
+        title="Normalise le papier et l'encre image par image. Couleur : papier ramene a un gris neutre, encre gardee. N&B : pour un corpus melant couleur et noir et blanc."
+      >
+        Uniformiser
+        <select
+          :value="uniformMode"
+          :disabled="keptItems.length === 0 || busy || gallery.view === 'triage'"
+          @change="onUniformChange"
+        >
+          <option value="none">Non</option>
+          <option value="color">Couleur</option>
+          <option value="gray">N&amp;B</option>
+          <option v-if="uniformMode === 'mixed'" value="mixed" disabled>Mixte</option>
+        </select>
+      </label>
       <div class="spacer"></div>
-      <span class="cv-status" :class="{ ready: cvReady }">
-        {{ cvReady ? "OpenCV pret" : "Chargement OpenCV..." }}
-      </span>
       <button
         class="btn primary"
         @click="showExportDialog = true"
@@ -150,11 +260,36 @@ async function openProjectFile() {
       </span>
     </div>
 
+    <div v-if="keptItems.length > 0" class="reviewbar">
+      <div
+        v-if="review.viewed > 0"
+        class="reviewbar-seg viewed"
+        :style="{ width: review.viewed + '%' }"
+        :title="`Vues individuellement : ${reviewStats.viewed}/${reviewStats.total}`"
+      >
+        {{ Math.round(review.viewed) }}%
+      </div>
+      <div
+        v-if="review.cropped > 0"
+        class="reviewbar-seg cropped"
+        :style="{ width: review.cropped + '%' }"
+        :title="`Recadrees par un preset, pas encore vues : ${reviewStats.cropped}/${reviewStats.total}`"
+      >
+        {{ Math.round(review.cropped) }}%
+      </div>
+    </div>
+
     <div class="body">
       <DetailView v-if="gallery.activeId" />
       <main v-else class="grid-area">
         <div v-if="gallery.items.length === 0" class="empty-grid">
-          {{ gallery.folder ? "Aucune image trouvee" : "Ouvrez un dossier pour commencer" }}
+          {{
+            gallery.loading
+              ? "Lecture du dossier..."
+              : gallery.folder
+                ? "Aucune image trouvee"
+                : "Ouvrez un dossier pour commencer"
+          }}
         </div>
         <BlurTriage v-else-if="gallery.view === 'triage'" />
         <GalleryGrid v-else />
@@ -218,16 +353,45 @@ async function openProjectFile() {
   margin-right: 6px;
 }
 
+.crop {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+.crop select {
+  font: inherit;
+  max-width: 220px;
+}
 .spacer {
   flex: 1;
 }
 
-.cv-status {
-  font-size: 12px;
-  color: var(--text-muted);
+
+.reviewbar {
+  display: flex;
+  height: 16px;
+  background: var(--panel-2);
+  border-bottom: 1px solid var(--border);
+  overflow: hidden;
 }
-.cv-status.ready {
-  color: #1a7f37;
+.reviewbar-seg {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  white-space: nowrap;
+  font-size: 10px;
+  font-weight: 600;
+  color: #fff;
+  transition: width 0.2s ease;
+}
+.reviewbar-seg.viewed {
+  background: #2da44e;
+}
+.reviewbar-seg.cropped {
+  background: #e8833a;
 }
 
 .progressbar {

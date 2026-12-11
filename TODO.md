@@ -1,3 +1,2 @@
-- l'export est vraiment très lent
-- afficher des erreurs directement dans l'interface si jamais il y en a
-- mettre des icones pour ouvrir projet / sauvegarder projet
+- tester le recadrage YOLO avec les modeles entraines (exporter les .pt en .onnx, voir README)
+- verifier le seuil de flou par defaut (300) et la detection de planches sur de vrais scans

@@ -33,9 +33,9 @@ function onThreshold(e: Event) {
         Seuil
         <input
           type="range"
-          min="10"
-          max="400"
-          step="5"
+          min="20"
+          max="2000"
+          step="10"
           :value="gallery.blurThreshold"
           @input="onThreshold"
         />
@@ -117,7 +117,7 @@ function onThreshold(e: Event) {
   color: var(--text-muted);
 }
 .threshold .val {
-  width: 32px;
+  width: 40px;
   text-align: right;
 }
 .spacer {

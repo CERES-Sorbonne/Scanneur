@@ -1,129 +1,148 @@
 import { invoke } from "@tauri-apps/api/core";
-import { WorkerPool } from "./pool";
+import { reactive } from "vue";
 import { DETECT_PRESETS } from "./types";
-import type { DetectOpts, ImageItem, Point } from "./types";
-import { cachedImage, hashKey, writeCachedImage } from "./thumbnails";
+import type { Corners, DetectOpts, ImageItem } from "./types";
 
-export const POOL_SIZE = Math.min(
+// Every image operation runs natively in Rust on its blocking thread pool; this
+// bounds how many we keep in flight at once.
+export const CONCURRENCY = Math.min(
   8,
   Math.max(2, navigator.hardwareConcurrency || 2),
 );
 
-// Working resolution for detection/preview/grid; 0 means full resolution.
-const WORK_MAX = 1000;
-
-// Decodes (and optionally downscales) an image to raw RGBA in Rust. Returns the
-// header + pixels buffer the worker turns into a mat, avoiding the WebView's
-// leaky image decoding that crashed large batches.
-async function decodeRgba(path: string, maxDim: number): Promise<ArrayBuffer> {
-  return await invoke<ArrayBuffer>("decode_rgba", { path, maxDim });
+export interface ModelInfo {
+  path: string;
+  name: string;
+  task: string;
+  classes: string[];
+  size: number;
 }
 
-let pool: WorkerPool | null = null;
-function getPool(): WorkerPool {
-  if (!pool) {
-    pool = new WorkerPool(
-      () =>
-        new Worker(new URL("./processor.worker.ts", import.meta.url), {
-          type: "module",
-        }),
-      POOL_SIZE,
-    );
+// Automatic cropping used when an image has no zones yet: the classic preset
+// cascade, or a YOLO model (best box only, or every box with `multi`).
+export const crop = reactive<{
+  model: string | null;
+  multi: boolean;
+  models: ModelInfo[];
+}>({ model: null, multi: false, models: [] });
+
+type Quad = [[number, number], [number, number], [number, number], [number, number]];
+
+export type DetectSpec =
+  | { kind: "presets"; list: DetectOpts[] }
+  | { kind: "yolo"; model: string; multi: boolean };
+
+export function autoSpec(): DetectSpec {
+  if (crop.model) return { kind: "yolo", model: crop.model, multi: crop.multi };
+  return {
+    kind: "presets",
+    list: DETECT_PRESETS.filter((p) => !p.manualOnly).map((p) => p.opts),
+  };
+}
+
+export function presetSpec(index: number | "yolo"): DetectSpec {
+  if (index === "yolo") {
+    if (!crop.model) throw new Error("aucun modele YOLO selectionne");
+    return { kind: "yolo", model: crop.model, multi: crop.multi };
   }
-  return pool;
+  return { kind: "presets", list: [DETECT_PRESETS[index].opts] };
 }
 
-// Plain corner copies: the worker cannot structured-clone Vue reactive proxies.
-function plainCorners(
-  item: ImageItem,
-): [Point, Point, Point, Point] | null {
-  return item.corners
-    ? (item.corners.map((p) => ({ x: p.x, y: p.y })) as [
-        Point,
-        Point,
-        Point,
-        Point,
-      ])
-    : null;
+function toQuad(c: Corners): Quad {
+  return c.map((p) => [p.x, p.y]) as Quad;
 }
 
-// Computes only the blur score (variance of Laplacian); lighter than detection.
+function toCorners(q: Quad): Corners {
+  return q.map(([x, y]) => ({ x, y })) as Corners;
+}
+
+function plainParams(item: ImageItem) {
+  const { binarize, brightness, contrast, bw, uniform } = item.params;
+  return { binarize, brightness, contrast, bw, uniform: uniform ?? "none" };
+}
+
 export async function blurItem(item: ImageItem): Promise<number> {
-  const buf = await decodeRgba(item.path, WORK_MAX);
-  const res = await getPool().exec<{ blurScore: number }>(
-    { op: "blur", buf },
-    [buf],
-  );
-  return res.blurScore;
+  return await invoke<number>("blur_score", { path: item.path });
 }
 
-// Runs one detection preset and returns its corners (or null if none found).
+// Zones found by `spec` (empty when nothing was found).
 export async function detectItem(
   item: ImageItem,
-  opts: DetectOpts,
-): Promise<[Point, Point, Point, Point] | null> {
-  const buf = await decodeRgba(item.path, WORK_MAX);
-  const res = await getPool().exec<{
-    corners: [Point, Point, Point, Point] | null;
-  }>({ op: "detect", buf, opts }, [buf]);
-  return res.corners;
+  spec: DetectSpec,
+): Promise<Corners[]> {
+  const zones = await invoke<Quad[]>("detect_zones", { path: item.path, spec });
+  return zones.map(toCorners);
 }
 
-// Produces the processed preview, reusing the cache when path, mtime, corners
-// and params are unchanged.
-export async function processItem(item: ImageItem): Promise<string> {
-  const key = hashKey(
-    item.path,
-    item.mtime,
-    "proc",
-    JSON.stringify(item.corners),
-    JSON.stringify(item.params),
+// Renders one zone of the processed image into the cache and returns its path.
+// Without zones they are detected first (automatic crop settings) and stored on
+// the item.
+export async function processItem(item: ImageItem, zone = 0): Promise<string> {
+  const res = await invoke<{ path: string; zones: Quad[] | null }>(
+    "process_image",
+    {
+      path: item.path,
+      zones: item.zones ? item.zones.map(toQuad) : null,
+      zone,
+      params: plainParams(item),
+      detect: item.zones ? null : autoSpec(),
+    },
   );
-  const cached = await cachedImage(key);
-  if (cached) return cached;
-  const buf = await decodeRgba(item.path, WORK_MAX);
-  // No corners yet: auto-detect them in the same worker pass (single decode),
-  // trying every preset from strict to permissive so near-identical scans crop
-  // consistently instead of one of them falling back to the full frame.
-  const detectOptsList = item.corners
-    ? undefined
-    : DETECT_PRESETS.map((p) => p.opts);
-  const res = await getPool().exec<{
-    blob: ArrayBuffer;
-    corners: [Point, Point, Point, Point] | null;
-  }>(
-    { op: "process", buf, corners: plainCorners(item), params: { ...item.params }, detectOptsList },
-    [buf],
-  );
-  if (detectOptsList && res.corners) item.corners = res.corners;
-  return await writeCachedImage(key, new Blob([res.blob], { type: "image/jpeg" }));
+  if (!item.zones && res.zones) item.zones = res.zones.map(toCorners);
+  return res.path;
 }
 
-// Live editing render: processes with the current corners/params and returns an
-// object URL without touching the cache (caller must revoke it).
-export async function processPreview(item: ImageItem): Promise<string> {
-  const buf = await decodeRgba(item.path, WORK_MAX);
-  const res = await getPool().exec<{ blob: ArrayBuffer }>(
-    { op: "process", buf, corners: plainCorners(item), params: { ...item.params } },
-    [buf],
-  );
-  return URL.createObjectURL(new Blob([res.blob], { type: "image/jpeg" }));
+// Live editing render of one zone as an object URL, outside the cache (caller
+// revokes it).
+export async function processPreview(item: ImageItem, zone = 0): Promise<string> {
+  const z = item.zones?.[zone];
+  const buf = await invoke<ArrayBuffer>("preview_image", {
+    path: item.path,
+    corners: z ? toQuad(z) : null,
+    params: plainParams(item),
+  });
+  return URL.createObjectURL(new Blob([buf], { type: "image/jpeg" }));
 }
 
-// Full-resolution export, done entirely in Rust (decode, perspective warp,
-// adjustments, optional B&W, JPEG encode and file write). Avoids the large RGBA
-// IPC transfers, the wasm OpenCV pass and the canvas JPEG encoding the worker
-// pipeline incurred, so it runs far faster and can use full concurrency.
-export async function exportImageToFile(
+// Working image path plus the original dimensions, for sources the WebView
+// cannot display itself (TIFF).
+export async function workImage(
+  path: string,
+): Promise<{ path: string; width: number; height: number }> {
+  return await invoke("work_image", { path });
+}
+
+// Full-resolution export of every zone (one decode), to `outPaths[i]`.
+export async function exportImageToFiles(
   item: ImageItem,
-  outPath: string,
+  outPaths: string[],
 ): Promise<void> {
   await invoke("export_image", {
     path: item.path,
-    outPath,
-    corners: item.corners ? item.corners.map((p) => [p.x, p.y]) : null,
-    params: { ...item.params },
+    targets: outPaths.map((outPath, i) => ({
+      zone: item.zones?.[i] ? toQuad(item.zones[i]) : null,
+      outPath,
+    })),
+    params: plainParams(item),
   });
+}
+
+export async function listModels(): Promise<void> {
+  crop.models = await invoke<ModelInfo[]>("list_models");
+  if (crop.model && !crop.models.some((m) => m.path === crop.model)) {
+    crop.model = null;
+  }
+}
+
+export async function importModel(src: string): Promise<ModelInfo> {
+  const info = await invoke<ModelInfo>("import_model", { src });
+  await listModels();
+  return info;
+}
+
+export async function removeModel(path: string): Promise<void> {
+  await invoke("remove_model", { path });
+  await listModels();
 }
 
 // Runs `fn` over items with bounded concurrency so we never read the whole

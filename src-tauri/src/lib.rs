@@ -1,3 +1,17 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use tauri::{Manager, State};
+
+mod detect;
+mod frame;
+mod imaging;
+mod render;
+mod yolo;
+
+use detect::DetectOpts;
+use imaging::{err, CacheDir, Quad};
+use render::Params;
+
 // Reads any file as raw bytes, bypassing the fs plugin scope so source images on
 // any drive or folder can be loaded. Response carries the bytes as an ArrayBuffer.
 #[tauri::command]
@@ -29,161 +43,277 @@ fn copy_file(src: String, dst: String) -> Result<(), String> {
     std::fs::copy(&src, &dst).map(|_| ()).map_err(|e| e.to_string())
 }
 
-// Decodes an image and applies its EXIF orientation, so the pixel buffer matches
-// what the WebView shows in an <img> (browsers honour the EXIF tag). Without this
-// a portrait photo tagged "rotate 90" decodes landscape here, and the corners the
-// user drew on the upright preview land in a rotated coordinate space: the crop
-// and the export come out wrong.
-fn open_image(path: &str) -> Result<image::DynamicImage, String> {
-    use image::ImageDecoder;
-    let mut decoder = image::ImageReader::open(path)
-        .map_err(|e| e.to_string())?
-        .with_guessed_format()
-        .map_err(|e| e.to_string())?
-        .into_decoder()
-        .map_err(|e| e.to_string())?;
-    let orientation = decoder.orientation().map_err(|e| e.to_string())?;
-    let mut img = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
-    img.apply_orientation(orientation);
-    Ok(img)
+// Every image command runs on the blocking pool so concurrent calls from the
+// frontend execute in parallel instead of serializing on the main thread.
+async fn blocking<T, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(f).await.map_err(err)?
 }
 
-// Synchronous decode worker: returns the header + RGBA payload as a byte buffer.
-fn decode_rgba_inner(path: String, max_dim: u32) -> Result<Vec<u8>, String> {
-    let img = open_image(&path)?;
-    let orig_w = img.width();
-    let orig_h = img.height();
-    let scaled = if max_dim > 0 && orig_w.max(orig_h) > max_dim {
-        img.thumbnail(max_dim, max_dim)
-    } else {
-        img
-    };
-    let rgba = scaled.to_rgba8();
-    let out_w = rgba.width();
-    let out_h = rgba.height();
-    let pixels = rgba.into_raw();
-    let mut out = Vec::with_capacity(16 + pixels.len());
-    out.extend_from_slice(&orig_w.to_le_bytes());
-    out.extend_from_slice(&orig_h.to_le_bytes());
-    out.extend_from_slice(&out_w.to_le_bytes());
-    out.extend_from_slice(&out_h.to_le_bytes());
-    out.extend_from_slice(&pixels);
-    Ok(out)
+fn cache_dir(state: &State<'_, CacheDir>) -> PathBuf {
+    state.0.clone()
 }
 
-// Decodes an image to raw RGBA in Rust, optionally downscaled to fit `max_dim`
-// (0 = full resolution). Doing this natively avoids the WebView's leaky
-// createImageBitmap, which crashed on large batches. The reply is a small
-// header (orig_w, orig_h, out_w, out_h as little-endian u32) followed by the
-// RGBA pixels, so the worker can build an OpenCV mat without any image decoding.
-//
-// Async + spawn_blocking so concurrent calls from the worker pool run in
-// parallel on the blocking thread pool. A synchronous command would serialize
-// on the main thread, starving the workers (the ~10% CPU symptom).
+fn path_string(p: PathBuf) -> String {
+    p.to_string_lossy().into_owned()
+}
+
 #[tauri::command]
-async fn decode_rgba(path: String, max_dim: u32) -> Result<tauri::ipc::Response, String> {
-    let out = tauri::async_runtime::spawn_blocking(move || decode_rgba_inner(path, max_dim))
-        .await
-        .map_err(|e| e.to_string())??;
-    Ok(tauri::ipc::Response::new(out))
+async fn scan_folder(root: String) -> Result<Vec<imaging::ScannedFile>, String> {
+    blocking(move || {
+        let mut out = Vec::new();
+        imaging::scan(std::path::Path::new(&root), &mut out)?;
+        Ok(out)
+    })
+    .await
 }
 
-// Full-resolution export render, done natively to avoid the heavy RGBA IPC
-// transfers, the wasm OpenCV pass and the canvas JPEG encoding the worker used.
-// Corners are in original image coordinates (or null for the full frame), params
-// mirror the worker pipeline (perspective warp, brightness/contrast, optional
-// adaptive B&W). Writes the JPEG straight to `out_path`, returning nothing.
+// Cached grid thumbnail path, generated from the working image on a miss.
+#[tauri::command]
+async fn thumbnail(state: State<'_, CacheDir>, path: String) -> Result<String, String> {
+    let cache = cache_dir(&state);
+    blocking(move || imaging::thumbnail(&cache, &path).map(path_string)).await
+}
+
+#[derive(serde::Serialize)]
+struct WorkImage {
+    path: String,
+    width: u32,
+    height: u32,
+}
+
+// Working image file plus the original (oriented) dimensions, for displaying
+// formats the WebView cannot decode (TIFF) while keeping corner coordinates in
+// the original space.
+#[tauri::command]
+async fn work_image(state: State<'_, CacheDir>, path: String) -> Result<WorkImage, String> {
+    let cache = cache_dir(&state);
+    blocking(move || {
+        let work = imaging::load_work(&cache, &path)?;
+        Ok(WorkImage {
+            path: path_string(imaging::work_file(&cache, &path)?),
+            width: work.orig_w,
+            height: work.orig_h,
+        })
+    })
+    .await
+}
+
+// Decodes the full image (the score needs the detail), and stores the working
+// image from the same decode so later steps skip it.
+#[tauri::command]
+async fn blur_score(state: State<'_, CacheDir>, path: String) -> Result<f64, String> {
+    let cache = cache_dir(&state);
+    blocking(move || {
+        let full = imaging::open_image(&path)?;
+        let score = render::blur_score(&full);
+        if !imaging::work_file(&cache, &path)?.exists() {
+            imaging::store_work(&cache, &path, &full)?;
+        }
+        Ok(score)
+    })
+    .await
+}
+
+// How zones are found when an image has none yet: the classic presets (tried
+// in order until one finds something) or a YOLO model, keeping only the best
+// box unless `multi` asks for every detected frame.
 #[derive(serde::Deserialize)]
-struct ExportParams {
-    binarize: i32,
-    brightness: i32,
-    contrast: i32,
-    bw: bool,
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum DetectSpec {
+    Presets { list: Vec<DetectOpts> },
+    Yolo { model: String, multi: bool },
 }
 
-fn export_image_inner(
+fn find_zones(models: &yolo::Models, work: &imaging::Work, spec: &DetectSpec) -> Result<Vec<Quad>, String> {
+    let zones = match spec {
+        DetectSpec::Presets { list } => detect::detect_cascade(&work.img, list),
+        DetectSpec::Yolo { model, multi } => {
+            let mut z = yolo::detect(&*yolo::get(models, model)?, &work.img)?;
+            if !multi {
+                z.truncate(1);
+            }
+            z
+        }
+    };
+    let inv = 1.0 / work.scale();
+    Ok(zones.iter().map(|q| render::scale_quad(q, inv)).collect())
+}
+
+// Zones in original image coordinates; empty when nothing was found.
+#[tauri::command]
+async fn detect_zones(
+    state: State<'_, CacheDir>,
+    models: State<'_, Arc<yolo::Models>>,
     path: String,
+    spec: DetectSpec,
+) -> Result<Vec<Quad>, String> {
+    let cache = cache_dir(&state);
+    let models = models.inner().clone();
+    blocking(move || find_zones(&models, &imaging::load_work(&cache, &path)?, &spec)).await
+}
+
+#[derive(serde::Serialize)]
+struct Processed {
+    path: String,
+    zones: Option<Vec<Quad>>,
+}
+
+fn quad_key(q: Option<&Quad>) -> String {
+    match q {
+        Some(q) => q.iter().map(|p| format!("{:.2},{:.2}", p[0], p[1])).collect::<Vec<_>>().join(";"),
+        None => "full".into(),
+    }
+}
+
+// Working-resolution render of one zone, written to the cache. Without zones,
+// they are detected first with `detect` and returned in `zones`. The cache key
+// uses the final zone, so later calls with the detected zones hit it.
+#[tauri::command]
+async fn process_image(
+    state: State<'_, CacheDir>,
+    models: State<'_, Arc<yolo::Models>>,
+    path: String,
+    zones: Option<Vec<Quad>>,
+    zone: usize,
+    params: Params,
+    detect: Option<DetectSpec>,
+) -> Result<Processed, String> {
+    let cache = cache_dir(&state);
+    let models = models.inner().clone();
+    blocking(move || {
+        let key = |q: Option<&Quad>| {
+            imaging::cache_file(&cache, "proc", &path, &format!("{}|{}", quad_key(q), params.key()))
+        };
+        if let Some(z) = &zones {
+            let file = key(z.get(zone))?;
+            if file.exists() {
+                return Ok(Processed { path: path_string(file), zones: None });
+            }
+        }
+        let work = imaging::load_work(&cache, &path)?;
+        let mut detected = None;
+        let mut used = zones;
+        if used.is_none() {
+            if let Some(spec) = &detect {
+                let found = find_zones(&models, &work, spec)?;
+                if !found.is_empty() {
+                    detected = Some(found.clone());
+                    used = Some(found);
+                }
+            }
+        }
+        let q = used.as_ref().and_then(|z| z.get(zone));
+        let file = key(q)?;
+        if !file.exists() {
+            let wq = match q {
+                Some(q) => render::scale_quad(q, work.scale()),
+                None => render::full_quad(work.img.width() as f64, work.img.height() as f64),
+            };
+            let out = render::transform(&work.img, &wq, &params)?;
+            imaging::write_atomic(&file, &imaging::encode_jpeg(&out, 85)?)?;
+        }
+        Ok(Processed { path: path_string(file), zones: detected })
+    })
+    .await
+}
+
+// Live editing render, returned as JPEG bytes without touching the cache.
+#[tauri::command]
+async fn preview_image(
+    state: State<'_, CacheDir>,
+    path: String,
+    corners: Option<Quad>,
+    params: Params,
+) -> Result<tauri::ipc::Response, String> {
+    let cache = cache_dir(&state);
+    blocking(move || {
+        let work = imaging::load_work(&cache, &path)?;
+        let q = match &corners {
+            Some(q) => render::scale_quad(q, work.scale()),
+            None => render::full_quad(work.img.width() as f64, work.img.height() as f64),
+        };
+        let out = render::transform(&work.img, &q, &params)?;
+        Ok(tauri::ipc::Response::new(imaging::encode_jpeg(&out, 85)?))
+    })
+    .await
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportTarget {
+    zone: Option<Quad>,
     out_path: String,
-    corners: Option<[[f64; 2]; 4]>,
-    params: ExportParams,
-) -> Result<(), String> {
-    use image::{GrayImage, Luma, Rgb, RgbImage};
-    use imageproc::geometric_transformations::{warp_into, Interpolation, Projection};
+}
 
-    let src = open_image(&path)?.to_rgb8();
-    let (w, h) = (src.width() as f64, src.height() as f64);
-
-    let quad = corners.unwrap_or([[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]]);
-    let [tl, tr, br, bl] = quad;
-    let dist = |a: [f64; 2], b: [f64; 2]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt();
-    let out_w = dist(br, bl).max(dist(tr, tl)).round().max(1.0) as u32;
-    let out_h = dist(tr, br).max(dist(tl, bl)).round().max(1.0) as u32;
-
-    // Projection maps output-rectangle coords back to the source quad, so
-    // warp_into can sample the source for each destination pixel.
-    let from = [
-        (0.0f32, 0.0f32),
-        ((out_w - 1) as f32, 0.0),
-        ((out_w - 1) as f32, (out_h - 1) as f32),
-        (0.0, (out_h - 1) as f32),
-    ];
-    let to = [
-        (tl[0] as f32, tl[1] as f32),
-        (tr[0] as f32, tr[1] as f32),
-        (br[0] as f32, br[1] as f32),
-        (bl[0] as f32, bl[1] as f32),
-    ];
-    let proj = Projection::from_control_points(from, to).ok_or("projection failed")?;
-    let mut warped = RgbImage::new(out_w, out_h);
-    warp_into(&src, &proj, Interpolation::Bilinear, Rgb([0, 0, 0]), &mut warped);
-
-    // Brightness/contrast: saturate(alpha*x + beta), matching convertScaleAbs.
-    let alpha = (100.0 + params.contrast as f64) / 100.0;
-    let beta = params.brightness as f64;
-    for px in warped.pixels_mut() {
-        for c in 0..3 {
-            px[c] = (alpha * px[c] as f64 + beta).round().clamp(0.0, 255.0) as u8;
+// Full-resolution export: one decode, then one rendered file per zone.
+#[tauri::command]
+async fn export_image(path: String, targets: Vec<ExportTarget>, params: Params) -> Result<(), String> {
+    blocking(move || {
+        let src = imaging::open_image(&path)?.to_rgb8();
+        for t in targets {
+            let q = t.zone.unwrap_or(render::full_quad(src.width() as f64, src.height() as f64));
+            let buf = imaging::encode_jpeg(&render::transform(&src, &q, &params)?, 85)?;
+            if let Some(parent) = std::path::Path::new(&t.out_path).parent() {
+                std::fs::create_dir_all(parent).map_err(err)?;
+            }
+            std::fs::write(&t.out_path, &buf).map_err(err)?;
         }
-    }
-
-    let mut buf = Vec::new();
-    if params.bw {
-        // Adaptive Gaussian threshold: a whole-image Gaussian blur approximates
-        // the local weighted mean, then dst = src > mean - C ? 255 : 0. Sigma
-        // 2.6 matches OpenCV's default for blockSize 15.
-        let gray = image::DynamicImage::ImageRgb8(warped).to_luma8();
-        let mean = image::imageops::blur(&gray, 2.6);
-        let c = ((params.binarize - 50) as f64 / 5.0).round() as i32;
-        let mut out = GrayImage::new(out_w, out_h);
-        for (x, y, px) in gray.enumerate_pixels() {
-            let t = mean.get_pixel(x, y)[0] as i32 - c;
-            out.put_pixel(x, y, Luma([if px[0] as i32 > t { 255 } else { 0 }]));
-        }
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 85)
-            .encode_image(&out)
-            .map_err(|e| e.to_string())?;
-    } else {
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 85)
-            .encode_image(&warped)
-            .map_err(|e| e.to_string())?;
-    }
-
-    if let Some(parent) = std::path::Path::new(&out_path).parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(&out_path, &buf).map_err(|e| e.to_string())
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
-async fn export_image(
-    path: String,
-    out_path: String,
-    corners: Option<[[f64; 2]; 4]>,
-    params: ExportParams,
-) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || export_image_inner(path, out_path, corners, params))
-        .await
-        .map_err(|e| e.to_string())?
+async fn list_models(dir: State<'_, yolo::ModelsDir>) -> Result<Vec<yolo::ModelInfo>, String> {
+    let dir = dir.0.clone();
+    blocking(move || {
+        let mut out: Vec<yolo::ModelInfo> = std::fs::read_dir(&dir)
+            .map_err(err)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("onnx")))
+            .filter_map(|p| yolo::info(&p).ok())
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    })
+    .await
+}
+
+// Copies an .onnx model into the app's model folder after checking it loads.
+#[tauri::command]
+async fn import_model(
+    dir: State<'_, yolo::ModelsDir>,
+    models: State<'_, Arc<yolo::Models>>,
+    src: String,
+) -> Result<yolo::ModelInfo, String> {
+    let dir = dir.0.clone();
+    let models = models.inner().clone();
+    blocking(move || {
+        let src = std::path::Path::new(&src);
+        if !src.extension().is_some_and(|e| e.eq_ignore_ascii_case("onnx")) {
+            return Err("le modele doit etre au format .onnx (yolo export format=onnx)".into());
+        }
+        let dst = dir.join(src.file_name().ok_or("nom de fichier invalide")?);
+        std::fs::copy(src, &dst).map_err(err)?;
+        let dst_s = path_string(dst.clone());
+        yolo::forget(&models, &dst_s);
+        if let Err(e) = yolo::get(&models, &dst_s) {
+            let _ = std::fs::remove_file(&dst);
+            return Err(e);
+        }
+        yolo::info(&dst)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn remove_model(models: State<'_, Arc<yolo::Models>>, path: String) -> Result<(), String> {
+    yolo::forget(&models, &path);
+    std::fs::remove_file(&path).map_err(err)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -192,12 +322,31 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
+        .setup(|app| {
+            let dir = app.path().app_cache_dir()?.join("thumbnails");
+            std::fs::create_dir_all(&dir)?;
+            app.manage(CacheDir(dir));
+            let models = app.path().app_data_dir()?.join("models");
+            std::fs::create_dir_all(&models)?;
+            app.manage(yolo::ModelsDir(models));
+            app.manage(Arc::new(yolo::Models::default()));
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             read_file_bytes,
             write_file_bytes,
             copy_file,
-            decode_rgba,
-            export_image
+            scan_folder,
+            thumbnail,
+            work_image,
+            blur_score,
+            detect_zones,
+            process_image,
+            preview_image,
+            export_image,
+            list_models,
+            import_model,
+            remove_model
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

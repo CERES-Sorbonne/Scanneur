@@ -10,9 +10,17 @@ export interface ProcessParams {
   brightness: number;
   contrast: number;
   bw: boolean;
+  // Per-image uniformization so a batch comes out homogeneous: paper-anchored
+  // levels, in greyscale (mixed colour / greyscale corpus) or in colour with
+  // the paper neutralized.
+  uniform: Uniform;
 }
 
-// Tunables for the document contour detection, from strict to permissive.
+export type Uniform = "none" | "gray" | "color";
+
+export type Corners = [Point, Point, Point, Point];
+
+// Tunables for the crop detection.
 export interface DetectOpts {
   cannyLow: number;
   cannyHigh: number;
@@ -23,18 +31,69 @@ export interface DetectOpts {
   forceMinAreaRect: boolean;
   // "edges" (default): Canny contour detection. "foreground": saturation
   // segmentation, for colored paper on a white background (ignores the white
-  // margins and the ruler strip, which have near-zero saturation).
-  method?: "edges" | "foreground";
+  // margins and the ruler strip, which have near-zero saturation). "multi":
+  // every photo of a contact sheet or album page, one zone each. "photo": the
+  // print itself among nested frames (mount, mat, print), ignoring colour
+  // charts and annotations; full image when no frame stands out. "photos":
+  // the same, but every separate print, stereo views split.
+  method?: "edges" | "foreground" | "multi" | "photo" | "photos";
 }
 
 export interface DetectPreset {
   name: string;
   opts: DetectOpts;
+  // Left out of the automatic cascade run at import.
+  manualOnly?: boolean;
 }
 
+// Order sets the button order. Only "Photo sur carton" runs at import: it
+// always returns a zone (the full image when no frame stands out), so any
+// preset after it in the cascade would never run.
 export const DETECT_PRESETS: DetectPreset[] = [
   {
+    name: "Photo sur carton",
+    opts: {
+      cannyLow: 0,
+      cannyHigh: 0,
+      dilateIter: 0,
+      minAreaFrac: 0.03,
+      approxEps: 0.02,
+      allowMinAreaRect: true,
+      forceMinAreaRect: false,
+      method: "photo",
+    },
+  },
+  {
+    name: "Vues stereo / photos separees",
+    manualOnly: true,
+    opts: {
+      cannyLow: 0,
+      cannyHigh: 0,
+      dilateIter: 0,
+      minAreaFrac: 0.03,
+      approxEps: 0.02,
+      allowMinAreaRect: true,
+      forceMinAreaRect: false,
+      method: "photos",
+    },
+  },
+  {
+    name: "Planche (plusieurs photos)",
+    manualOnly: true,
+    opts: {
+      cannyLow: 0,
+      cannyHigh: 0,
+      dilateIter: 0,
+      minAreaFrac: 0.02,
+      approxEps: 0.02,
+      allowMinAreaRect: true,
+      forceMinAreaRect: false,
+      method: "multi",
+    },
+  },
+  {
     name: "Document (couleur)",
+    manualOnly: true,
     opts: {
       cannyLow: 0,
       cannyHigh: 0,
@@ -48,6 +107,7 @@ export const DETECT_PRESETS: DetectPreset[] = [
   },
   {
     name: "Stricte",
+    manualOnly: true,
     opts: {
       cannyLow: 75,
       cannyHigh: 200,
@@ -58,46 +118,7 @@ export const DETECT_PRESETS: DetectPreset[] = [
       forceMinAreaRect: false,
     },
   },
-  {
-    name: "Standard",
-    opts: {
-      cannyLow: 50,
-      cannyHigh: 150,
-      dilateIter: 2,
-      minAreaFrac: 0.2,
-      approxEps: 0.02,
-      allowMinAreaRect: true,
-      forceMinAreaRect: false,
-    },
-  },
-  {
-    name: "Permissive",
-    opts: {
-      cannyLow: 30,
-      cannyHigh: 100,
-      dilateIter: 3,
-      minAreaFrac: 0.1,
-      approxEps: 0.04,
-      allowMinAreaRect: true,
-      forceMinAreaRect: false,
-    },
-  },
-  {
-    name: "Rectangle",
-    opts: {
-      cannyLow: 50,
-      cannyHigh: 150,
-      dilateIter: 2,
-      minAreaFrac: 0.1,
-      approxEps: 0.02,
-      allowMinAreaRect: true,
-      forceMinAreaRect: true,
-    },
-  },
 ];
-
-// Detection preset used for the automatic first pass on import.
-export const DEFAULT_PRESET_INDEX = 1;
 
 export interface ImageItem {
   id: string;
@@ -109,11 +130,17 @@ export interface ImageItem {
   blurScore: number;
   isBlurry: boolean;
   ignored: boolean;
-  corners: [Point, Point, Point, Point] | null;
-  // Index into DETECT_PRESETS of the preset that produced the current corners,
-  // or null when they were set manually, reset, or auto-detected. Drives the
-  // highlighted preset button in the detail view.
-  presetIndex: number | null;
+  // Crop zones in original image coordinates; several for a composite (one
+  // output file each). null until detected or drawn.
+  zones: Corners[] | null;
+  // What produced the current zones: an index into DETECT_PRESETS, "yolo", or
+  // null when they were drawn manually, reset, or auto-detected. Drives the
+  // highlighted button in the detail view.
+  presetIndex: number | "yolo" | null;
+  // Opened in the detail view at least once (review progress bar).
+  viewed: boolean;
+  // Last error message for this image, shown on its grid cell.
+  error?: string;
   params: ProcessParams;
   status: ImageStatus;
 }

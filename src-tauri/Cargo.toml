@@ -26,9 +26,17 @@ tauri-plugin-dialog = "2.7.1"
 tauri-plugin-fs = "2.5.1"
 image = "0.25"
 imageproc = "0.25"
+jpeg-encoder = { version = "0.7.1", features = ["simd"] }
+tract-onnx = "0.23"
 
 # Optimize dependencies even in dev builds: image decoding is unusably slow when
-# the image crate is compiled unoptimized. Our own code stays debuggable.
+# the image crate is compiled unoptimized.
 [profile.dev.package."*"]
 opt-level = 3
+
+# Generic code from dependencies (JPEG encoding, warp, filters) is monomorphized
+# in our own crate, so it follows this level, not the one above. At 0 the export
+# runs about 7x slower than in release.
+[profile.dev]
+opt-level = 1
 

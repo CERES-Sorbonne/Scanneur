@@ -1,21 +1,33 @@
 import { computed, reactive } from "vue";
 import { join } from "@tauri-apps/api/path";
-import type { ImageItem, ImageStatus } from "./types";
-import { DETECT_PRESETS } from "./types";
+import type { Corners, ImageItem, ImageStatus, Uniform } from "./types";
 import { scanFolder } from "./files";
 import { copyFile, ensureThumbnail, readFileBytes, writeFileBytes } from "./thumbnails";
 import {
   blurItem,
+  crop,
   detectItem,
-  exportImageToFile,
+  exportImageToFiles,
+  CONCURRENCY,
   mapLimit,
-  POOL_SIZE,
+  presetSpec,
   processItem,
+  workImage,
 } from "./processing";
-import { pushError } from "./toast";
+import { errorText, reportError } from "./toast";
+
+function fail(item: ImageItem, kind: string, e: unknown): void {
+  reportError(kind, e, item.filename);
+  item.error = `${kind} : ${errorText(e)}`;
+  console.error(kind, item.path, e);
+}
+
+const DEFAULT_BLUR_THRESHOLD = 300;
 
 export const gallery = reactive<{
   folder: string | null;
+  // .scanproj file the current work was last saved to or opened from.
+  projectPath: string | null;
   items: ImageItem[];
   view: "grid" | "triage";
   activeId: string | null;
@@ -24,6 +36,7 @@ export const gallery = reactive<{
   loading: boolean;
   analyzing: boolean;
   processing: boolean;
+  processLabel: string;
   exporting: boolean;
   applying: boolean;
   exportDone: number;
@@ -34,19 +47,23 @@ export const gallery = reactive<{
   processTotal: number;
   applyDone: number;
   applyTotal: number;
+  applyLabel: string;
   processed: boolean;
+  groupByFolder: boolean;
 }>({
   folder: null,
+  projectPath: null,
   items: [],
   view: "grid",
   activeId: null,
   // Minimum grid cell width in px, adjustable via the thumbnail size slider.
   thumbSize: 160,
-  // Laplacian variance below this is treated as blurry.
-  blurThreshold: 100,
+  // Sharpness score below this is treated as blurry (see blur_score in Rust).
+  blurThreshold: DEFAULT_BLUR_THRESHOLD,
   loading: false,
   analyzing: false,
   processing: false,
+  processLabel: "Traitement",
   exporting: false,
   applying: false,
   exportDone: 0,
@@ -57,13 +74,68 @@ export const gallery = reactive<{
   processTotal: 0,
   applyDone: 0,
   applyTotal: 0,
+  applyLabel: "Application du preset",
   // True once a processing pass has been launched, gates the export button.
   processed: false,
+  groupByFolder: false,
 });
 
 // Non-ignored images, the working set shown in the grid and detail view.
 export const keptItems = computed(() =>
   gallery.items.filter((i) => !i.ignored),
+);
+
+// Path segments of an item relative to the imported root, file name last.
+function relSegments(item: ImageItem): string[] {
+  const root = gallery.folder ?? "";
+  const rel = item.path.startsWith(root) ? item.path.slice(root.length) : item.path;
+  return rel.split(/[\\/]/).filter(Boolean);
+}
+
+// Subfolder of an item relative to the imported root, "" for the root itself.
+export function folderOf(item: ImageItem): string {
+  return relSegments(item).slice(0, -1).join("/");
+}
+
+export interface FolderGroup {
+  folder: string;
+  items: ImageItem[];
+}
+
+// Kept images split by subfolder, in order of first appearance. A single group
+// when grouping is off, so the grid and navigation share one code path.
+export const folderGroups = computed<FolderGroup[]>(() => {
+  if (!gallery.groupByFolder) return [{ folder: "", items: keptItems.value }];
+  const map = new Map<string, ImageItem[]>();
+  for (const it of keptItems.value) {
+    const f = folderOf(it);
+    const list = map.get(f);
+    if (list) list.push(it);
+    else map.set(f, [it]);
+  }
+  return [...map].map(([folder, items]) => ({ folder, items }));
+});
+
+// Kept images in display order (grouped by folder when enabled).
+export const displayItems = computed(() =>
+  gallery.groupByFolder ? folderGroups.value.flatMap((g) => g.items) : keptItems.value,
+);
+
+// Folder groups folded in the grid (header only). Display state, not saved.
+export const collapsedFolders = reactive(new Set<string>());
+
+export function toggleFolder(folder: string): void {
+  if (collapsedFolders.has(folder)) collapsedFolders.delete(folder);
+  else collapsedFolders.add(folder);
+}
+
+export function setAllFolders(collapsed: boolean): void {
+  collapsedFolders.clear();
+  if (collapsed) for (const g of folderGroups.value) collapsedFolders.add(g.folder);
+}
+
+export const folderCount = computed(
+  () => new Set(gallery.items.map(folderOf)).size,
 );
 
 export const activeItem = computed(
@@ -72,7 +144,29 @@ export const activeItem = computed(
 
 export function openDetail(id: string): void {
   gallery.activeId = id;
+  markViewed();
 }
+
+function markViewed(): void {
+  const item = activeItem.value;
+  if (item) item.viewed = true;
+}
+
+export function setViewed(items: Iterable<ImageItem>, viewed: boolean): void {
+  for (const it of items) it.viewed = viewed;
+}
+
+// Review progress over kept images: opened in the detail view, or only
+// cropped by a preset (applied there, to a folder or to everything).
+export const reviewStats = computed(() => {
+  let viewed = 0;
+  let cropped = 0;
+  for (const it of keptItems.value) {
+    if (it.viewed) viewed++;
+    else if (it.presetIndex !== null) cropped++;
+  }
+  return { viewed, cropped, total: keptItems.value.length };
+});
 
 export function closeDetail(): void {
   gallery.activeId = null;
@@ -86,11 +180,12 @@ export function openTriage(): void {
 }
 
 export function stepDetail(dir: 1 | -1): void {
-  const list = keptItems.value;
+  const list = displayItems.value;
   const idx = list.findIndex((i) => i.id === gallery.activeId);
   const next = idx + dir;
   if (idx >= 0 && next >= 0 && next < list.length) {
     gallery.activeId = list[next].id;
+    markViewed();
   }
 }
 
@@ -105,9 +200,10 @@ function makeItem(path: string, filename: string, mtime: number): ImageItem {
     blurScore: 0,
     isBlurry: false,
     ignored: false,
-    corners: null,
+    zones: null,
     presetIndex: null,
-    params: { binarize: 50, brightness: 0, contrast: 0, bw: false },
+    viewed: false,
+    params: { binarize: 50, brightness: 0, contrast: 0, bw: false, uniform: "none" },
     status: "pending",
   };
 }
@@ -115,11 +211,20 @@ function makeItem(path: string, filename: string, mtime: number): ImageItem {
 export async function loadFolder(folder: string): Promise<void> {
   gallery.loading = true;
   gallery.folder = folder;
+  gallery.projectPath = null;
   gallery.view = "grid";
-  const files = await scanFolder(folder);
-  gallery.items = files.map((f) => makeItem(f.path, f.filename, f.mtime));
+  gallery.activeId = null;
+  gallery.items = [];
   gallery.processed = false;
-  gallery.loading = false;
+  collapsedFolders.clear();
+  try {
+    const t = performance.now();
+    const files = await scanFolder(folder);
+    gallery.items = files.map((f) => makeItem(f.path, f.filename, f.mtime));
+    console.info(`scan ${files.length} images en ${Math.round(performance.now() - t)} ms`);
+  } finally {
+    gallery.loading = false;
+  }
 }
 
 // Number of images a processing pass would handle (non-ignored, non-error).
@@ -131,11 +236,13 @@ export function blurryCount(): number {
   return gallery.items.filter((i) => i.isBlurry).length;
 }
 
-// Re-evaluates which images are blurry against a new threshold and re-arms the
-// default "ignore the blurry ones" selection.
+// Re-evaluates which scored images are blurry against a new threshold and
+// re-arms the default "ignore the blurry ones" selection. Unscored images (not
+// analyzed yet, or failed) keep their state.
 export function setBlurThreshold(t: number): void {
   gallery.blurThreshold = t;
   for (const it of gallery.items) {
+    if (it.blurScore <= 0) continue;
     it.isBlurry = it.blurScore < t;
     it.ignored = it.isBlurry;
   }
@@ -148,9 +255,11 @@ let thumbActive = 0;
 
 // Lazily generates an item's thumbnail when its cell scrolls into view, bounded
 // so fast scrolling does not read many files at once. Cache hits return fast.
+// Images that already have zones (reopened project, crop edited before any
+// processing) also get their processed thumbnail, so the grid shows the crop.
 export function requestThumb(item: ImageItem): void {
   if (
-    item.thumbOriginalPath ||
+    (item.thumbOriginalPath && !needsProcessedThumb(item)) ||
     thumbInflight.has(item.id) ||
     item.status === "error"
   ) {
@@ -161,19 +270,31 @@ export function requestThumb(item: ImageItem): void {
   pumpThumbs();
 }
 
+function needsProcessedThumb(item: ImageItem): boolean {
+  return !item.thumbProcessedPath && (item.zones?.length ?? 0) > 0 && item.status !== "processing";
+}
+
 function pumpThumbs(): void {
   while (thumbActive < THUMB_CONCURRENCY && thumbWaiting.length) {
     const item = thumbWaiting.shift()!;
     thumbActive++;
-    ensureThumbnail(item.path, item.mtime)
-      .then((p) => {
-        item.thumbOriginalPath = p;
-      })
-      .catch((e) => {
-        pushError(`Vignette impossible : ${item.filename}`);
-        console.error("thumbnail failed", item.path, e);
+    (async () => {
+      try {
+        if (!item.thumbOriginalPath) item.thumbOriginalPath = await ensureThumbnail(item.path);
+      } catch (e) {
+        fail(item, "Vignette impossible", e);
         item.status = "error";
-      })
+        return;
+      }
+      // Zones are set, so this never runs detection; cache hits return fast.
+      if (needsProcessedThumb(item)) {
+        try {
+          item.thumbProcessedPath = await processItem(item);
+        } catch (e) {
+          fail(item, "Vignette recadree impossible", e);
+        }
+      }
+    })()
       .finally(() => {
         thumbActive--;
         thumbInflight.delete(item.id);
@@ -192,12 +313,11 @@ export async function detectBlur(): Promise<void> {
   gallery.analyzing = true;
   gallery.analyzeTotal = toScore.length;
   gallery.analyzeDone = 0;
-  await mapLimit(toScore, POOL_SIZE, async (item) => {
+  await mapLimit(toScore, CONCURRENCY, async (item) => {
     try {
       item.blurScore = await blurItem(item);
     } catch (e) {
-      pushError(`Analyse du flou impossible : ${item.filename}`);
-      console.error("blur failed", item.path, e);
+      fail(item, "Analyse du flou impossible", e);
       item.status = "error";
     }
     gallery.analyzeDone++;
@@ -211,22 +331,23 @@ export async function detectBlur(): Promise<void> {
 }
 
 // Heavy pass: warp, binarize and adjust every non-ignored image.
-export async function processAll(): Promise<void> {
+export async function processAll(label = "Traitement"): Promise<void> {
   const todo = gallery.items.filter(
     (i) => !i.ignored && i.status !== "error",
   );
   gallery.processing = true;
+  gallery.processLabel = label;
   gallery.processTotal = todo.length;
   gallery.processDone = 0;
-  await mapLimit(todo, POOL_SIZE, async (item) => {
+  await mapLimit(todo, CONCURRENCY, async (item) => {
     item.status = "processing";
     try {
-      // processItem auto-detects corners in the same pass when needed.
+      // processItem auto-detects zones in the same pass when needed.
       item.thumbProcessedPath = await processItem(item);
       item.status = "done";
+      item.error = undefined;
     } catch (e) {
-      pushError(`Traitement impossible : ${item.filename}`);
-      console.error("process failed", item.path, e);
+      fail(item, "Traitement impossible", e);
       item.status = "error";
     }
     gallery.processDone++;
@@ -235,45 +356,138 @@ export async function processAll(): Promise<void> {
   gallery.processed = true;
 }
 
-// Regenerates an already-processed image's grid thumbnail after its corners or
+// Regenerates an already-processed image's grid thumbnail after its zones or
 // params were edited in the detail view. No-op if it was never processed.
 export async function refreshProcessed(item: ImageItem): Promise<void> {
   if (!item.thumbProcessedPath) return;
   try {
     item.thumbProcessedPath = await processItem(item);
   } catch (e) {
-    console.error("refresh failed", item.path, e);
+    fail(item, "Mise a jour de la vignette impossible", e);
   }
 }
 
-// Runs one detection preset over every other kept image, so a preset that crops
-// the current scan correctly can be propagated to the rest of the batch. Images
-// where nothing is found keep their existing corners; the count is returned so
-// the caller can report them. Already-processed thumbnails are regenerated.
-export async function applyPresetToOthers(
-  index: number,
-  exceptId: string,
-): Promise<number> {
-  const opts = DETECT_PRESETS[index].opts;
-  const todo = keptItems.value.filter(
-    (i) => i.id !== exceptId && i.status !== "error",
+// Sets the uniformization mode of every kept image and renders the result
+// right away, since the grid only shows it on processed thumbnails.
+export async function setUniformAll(mode: Uniform): Promise<void> {
+  for (const it of keptItems.value) it.params.uniform = mode;
+  await processAll(mode === "none" ? "Retour aux couleurs d'origine" : "Uniformisation");
+}
+
+// Kept images a preset would be propagated to from `except`: the whole batch,
+// or only its subfolder when `folder` is given.
+export function presetTargets(except: ImageItem, folder: string | null): ImageItem[] {
+  return keptItems.value.filter(
+    (i) =>
+      i.id !== except.id &&
+      i.status !== "error" &&
+      (folder === null || folderOf(i) === folder),
   );
+}
+
+// Runs one detection preset (or the selected YOLO model) over every other kept
+// image (or those of one subfolder), so a setting that crops the current scan
+// correctly can be propagated. Images where nothing is found keep their zones;
+// the count is returned so the caller can report them. Already-processed
+// thumbnails are regenerated.
+export async function applyPresetToOthers(
+  index: number | "yolo",
+  except: ImageItem,
+  folder: string | null = null,
+): Promise<number> {
+  return runPreset(index, presetTargets(except, folder), false);
+}
+
+// Grid shortcut: runs a preset over every kept image of one subfolder and
+// renders their processed thumbnails, so the crop can be judged at a glance.
+export async function applyPresetToFolder(
+  index: number | "yolo",
+  folder: string,
+): Promise<number> {
+  const todo = folderTargets(folder);
+  const failed = await runPreset(index, todo, true);
+  if (todo.length) gallery.processed = true;
+  return failed;
+}
+
+function folderTargets(folder: string): ImageItem[] {
+  return keptItems.value.filter(
+    (i) => i.status !== "error" && folderOf(i) === folder,
+  );
+}
+
+async function renderItem(item: ImageItem): Promise<void> {
+  item.status = "processing";
+  item.thumbProcessedPath = await processItem(item);
+  item.status = "done";
+  item.error = undefined;
+}
+
+// Undoes a folder's crop: every kept image of the subfolder gets one zone
+// covering the whole image, and its processed thumbnail is rendered.
+export async function resetFolderCrop(folder: string): Promise<void> {
+  const todo = folderTargets(folder);
   gallery.applying = true;
+  gallery.applyLabel = "Retour a l'image entiere";
+  gallery.applyTotal = todo.length;
+  gallery.applyDone = 0;
+  await mapLimit(todo, CONCURRENCY, async (item) => {
+    try {
+      const { width, height } = await workImage(item.path);
+      item.zones = [
+        [
+          { x: 0, y: 0 },
+          { x: width, y: 0 },
+          { x: width, y: height },
+          { x: 0, y: height },
+        ],
+      ];
+      item.presetIndex = null;
+      await renderItem(item);
+    } catch (e) {
+      fail(item, "Retour a l'image entiere impossible", e);
+      if (item.status === "processing") item.status = "error";
+    }
+    gallery.applyDone++;
+  });
+  gallery.applying = false;
+  if (todo.length) gallery.processed = true;
+}
+
+// With `render`, every image whose zones changed gets its processed thumbnail
+// rendered; otherwise only already-processed ones are refreshed.
+async function runPreset(
+  index: number | "yolo",
+  todo: ImageItem[],
+  render: boolean,
+): Promise<number> {
+  const spec = presetSpec(index);
+  gallery.applying = true;
+  gallery.applyLabel = "Application du preset";
   gallery.applyTotal = todo.length;
   gallery.applyDone = 0;
   let failed = 0;
-  await mapLimit(todo, POOL_SIZE, async (item) => {
+  await mapLimit(todo, CONCURRENCY, async (item) => {
     try {
-      const corners = await detectItem(item, opts);
-      if (corners) {
-        item.corners = corners;
+      const zones = await detectItem(item, spec);
+      if (zones.length) {
+        item.zones = zones;
         item.presetIndex = index;
-        await refreshProcessed(item);
+        if (render) {
+          await renderItem(item);
+        } else {
+          await refreshProcessed(item);
+        }
       } else {
         failed++;
       }
     } catch (e) {
-      console.error("apply preset failed", item.path, e);
+      if (item.status === "processing") {
+        fail(item, "Traitement impossible", e);
+        item.status = "error";
+      } else {
+        fail(item, "Detection impossible", e);
+      }
       failed++;
     }
     gallery.applyDone++;
@@ -288,27 +502,36 @@ function toJpgName(name: string): string {
 
 // Output path segments mirroring the item's subfolder structure under the
 // imported root, so files from different subfolders never collide on export.
-function outSegments(item: ImageItem): string[] {
-  const root = gallery.folder ?? "";
-  const rel = item.path.startsWith(root)
-    ? item.path.slice(root.length)
-    : item.path;
-  const segments = rel.split(/[\\/]/).filter(Boolean);
-  segments[segments.length - 1] = toJpgName(segments[segments.length - 1]);
+// A composite gets one file per zone, suffixed _1, _2...
+function outSegments(item: ImageItem, zone: number): string[] {
+  const segments = relSegments(item);
+  let name = segments[segments.length - 1];
+  if ((item.zones?.length ?? 0) > 1) {
+    name = name.replace(/(\.[^.]+)?$/, `_${zone + 1}$1`);
+  }
+  segments[segments.length - 1] = toJpgName(name);
   return segments;
 }
 
 // Serialized project file: the full computed state so a session can be reopened
 // without redoing detection or processing. Cached thumbnails live in the app
 // cache dir keyed by path+mtime(+params), so restoring the paths reuses them.
-const PROJECT_VERSION = 1;
+// v2: blur scores use the tiled half-resolution metric, v1 scores are dropped.
+// v3: `corners` became `zones` (several crops per image), crop settings saved.
+const PROJECT_VERSION = 3;
 
 interface ProjectFile {
   version: number;
   folder: string | null;
   blurThreshold: number;
   thumbSize: number;
-  items: ImageItem[];
+  crop?: { model: string | null; multi: boolean };
+  groupByFolder?: boolean;
+  items: (ImageItem & { corners?: Corners | null })[];
+}
+
+function plainZones(z: Corners[] | null | undefined): Corners[] | null {
+  return z ? z.map((c) => c.map((p) => ({ x: p.x, y: p.y })) as Corners) : null;
 }
 
 // Plain, non-reactive copy of an item for JSON serialization.
@@ -323,12 +546,21 @@ function plainItem(it: ImageItem): ImageItem {
     blurScore: it.blurScore,
     isBlurry: it.isBlurry,
     ignored: it.ignored,
-    corners: it.corners
-      ? (it.corners.map((p) => ({ x: p.x, y: p.y })) as ImageItem["corners"])
-      : null,
+    zones: plainZones(it.zones),
     presetIndex: it.presetIndex ?? null,
-    params: { ...it.params },
+    viewed: it.viewed ?? false,
+    params: {
+      binarize: it.params.binarize,
+      brightness: it.params.brightness,
+      contrast: it.params.contrast,
+      bw: it.params.bw,
+      // Projects saved before the colour mode stored a boolean `auto`.
+      uniform:
+        it.params.uniform ??
+        ((it.params as { auto?: boolean }).auto ? "gray" : "none"),
+    },
     status: it.status,
+    error: it.error,
   };
 }
 
@@ -344,10 +576,13 @@ export async function saveProject(path: string): Promise<void> {
     folder: gallery.folder,
     blurThreshold: gallery.blurThreshold,
     thumbSize: gallery.thumbSize,
+    crop: { model: crop.model, multi: crop.multi },
+    groupByFolder: gallery.groupByFolder,
     items: gallery.items.map(plainItem),
   };
   const bytes = new TextEncoder().encode(JSON.stringify(data));
   await writeFileBytes(path, bytes.buffer);
+  gallery.projectPath = path;
 }
 
 export async function openProject(path: string): Promise<void> {
@@ -358,12 +593,23 @@ export async function openProject(path: string): Promise<void> {
       new TextDecoder().decode(new Uint8Array(buf)),
     ) as ProjectFile;
     gallery.folder = data.folder;
-    gallery.blurThreshold = data.blurThreshold ?? 100;
+    gallery.projectPath = path;
+    const legacy = (data.version ?? 1) < 2;
+    gallery.blurThreshold = legacy
+      ? DEFAULT_BLUR_THRESHOLD
+      : (data.blurThreshold ?? DEFAULT_BLUR_THRESHOLD);
     gallery.thumbSize = data.thumbSize ?? 160;
+    gallery.groupByFolder = data.groupByFolder ?? false;
+    collapsedFolders.clear();
     gallery.items = (data.items ?? []).map((it) => ({
-      ...plainItem(it),
+      ...plainItem({ ...it, zones: it.zones ?? (it.corners ? [it.corners] : null) }),
+      blurScore: legacy ? 0 : it.blurScore,
       status: restoreStatus(it.status),
     }));
+    if (data.crop) {
+      crop.model = data.crop.model;
+      crop.multi = data.crop.multi;
+    }
     gallery.view = "grid";
     gallery.activeId = null;
     gallery.processed = gallery.items.some((i) => i.status === "done");
@@ -384,21 +630,26 @@ export async function exportAll(
   gallery.exporting = true;
   gallery.exportTotal = todo.length;
   gallery.exportDone = 0;
-  // Both paths run natively in Rust, so we can use full concurrency.
-  await mapLimit(todo, POOL_SIZE, async (item) => {
+  // Full-resolution renders hold several full-size buffers each, so fewer run
+  // at once; the copies are cheap.
+  const limit = fullRes ? Math.max(2, CONCURRENCY >> 1) : CONCURRENCY;
+  await mapLimit(todo, limit, async (item) => {
     try {
-      const path = await join(outDir, ...outSegments(item));
+      const count = Math.max(1, item.zones?.length ?? 0);
+      const paths = await Promise.all(
+        Array.from({ length: count }, (_, z) => join(outDir, ...outSegments(item, z))),
+      );
       if (fullRes) {
-        await exportImageToFile(item, path);
+        await exportImageToFiles(item, paths);
       } else {
         // processItem returns the working-resolution cache path, rendering it
         // on a miss; we then just copy that file to the export folder.
-        const cached = await processItem(item);
-        await copyFile(cached, path);
+        for (let z = 0; z < count; z++) {
+          await copyFile(await processItem(item, z), paths[z]);
+        }
       }
     } catch (e) {
-      pushError(`Echec de l'export : ${item.filename}`);
-      console.error("export failed", item.path, e);
+      fail(item, "Echec de l'export", e);
     }
     gallery.exportDone++;
   });

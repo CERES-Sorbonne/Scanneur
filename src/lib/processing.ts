@@ -20,11 +20,17 @@ export interface ModelInfo {
 
 // Automatic cropping used when an image has no zones yet: the classic preset
 // cascade, or a YOLO model (best box only, or every box with `multi`).
+// `folderMulti` overrides `multi` per subfolder (relative path, "" for root).
 export const crop = reactive<{
   model: string | null;
   multi: boolean;
+  folderMulti: Record<string, boolean>;
   models: ModelInfo[];
-}>({ model: null, multi: false, models: [] });
+}>({ model: null, multi: false, folderMulti: {}, models: [] });
+
+export function multiFor(folder: string): boolean {
+  return crop.folderMulti[folder] ?? crop.multi;
+}
 
 type Quad = [[number, number], [number, number], [number, number], [number, number]];
 
@@ -32,18 +38,18 @@ export type DetectSpec =
   | { kind: "presets"; list: DetectOpts[] }
   | { kind: "yolo"; model: string; multi: boolean };
 
-export function autoSpec(): DetectSpec {
-  if (crop.model) return { kind: "yolo", model: crop.model, multi: crop.multi };
+export function autoSpec(folder: string): DetectSpec {
+  if (crop.model) return { kind: "yolo", model: crop.model, multi: multiFor(folder) };
   return {
     kind: "presets",
     list: DETECT_PRESETS.filter((p) => !p.manualOnly).map((p) => p.opts),
   };
 }
 
-export function presetSpec(index: number | "yolo"): DetectSpec {
+export function presetSpec(index: number | "yolo", folder: string): DetectSpec {
   if (index === "yolo") {
     if (!crop.model) throw new Error("aucun modele YOLO selectionne");
-    return { kind: "yolo", model: crop.model, multi: crop.multi };
+    return { kind: "yolo", model: crop.model, multi: multiFor(folder) };
   }
   return { kind: "presets", list: [DETECT_PRESETS[index].opts] };
 }
@@ -76,8 +82,8 @@ export async function detectItem(
 
 // Renders one zone of the processed image into the cache and returns its path.
 // Without zones they are detected first (automatic crop settings) and stored on
-// the item.
-export async function processItem(item: ImageItem, zone = 0): Promise<string> {
+// the item, using the settings of its subfolder `folder`.
+export async function processItem(item: ImageItem, folder: string, zone = 0): Promise<string> {
   const res = await invoke<{ path: string; zones: Quad[] | null }>(
     "process_image",
     {
@@ -85,7 +91,7 @@ export async function processItem(item: ImageItem, zone = 0): Promise<string> {
       zones: item.zones ? item.zones.map(toQuad) : null,
       zone,
       params: plainParams(item),
-      detect: item.zones ? null : autoSpec(),
+      detect: item.zones ? null : autoSpec(folder),
     },
   );
   if (!item.zones && res.zones) item.zones = res.zones.map(toCorners);

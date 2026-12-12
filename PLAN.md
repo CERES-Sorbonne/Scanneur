@@ -1,4 +1,4 @@
-# Scanneur — Plan de développement
+# Cropy — Plan de développement
 
 Application de prétraitement par lots d'images scannées : crop automatique, correction
 d'angle, binarisation, détection de flou, avec édition interactive et export.

@@ -80,7 +80,7 @@ jobs:
           for (const p of paths) {
             const ext = exts.find((e) => p.endsWith(e));
             if (!ext) continue;
-            const dest = path.join('dist-release', `Scanneur-${VERSION}-${LABEL}${ext}`);
+            const dest = path.join('dist-release', `Cropy-${VERSION}-${LABEL}${ext}`);
             fs.copyFileSync(p, dest);
             console.log(`${p} -> ${dest}`);
           }
@@ -90,7 +90,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ inputs.version }}
-          name: "Scanneur v${{ inputs.version }}"
+          name: "Cropy v${{ inputs.version }}"
           body: "Voir les fichiers ci-dessous pour télécharger l'application."
           draft: true
           files: dist-release/*

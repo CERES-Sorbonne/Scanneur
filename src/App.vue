@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { gallery, keptItems, loadFolder, processAll, blurryCount, detectBlur, exportAll, toProcessCount, openTriage, saveProject, openProject, setUniformAll, reviewStats } from "./lib/store";
+import { gallery, keptItems, loadFolder, processAll, blurryCount, detectBlur, exportAll, toProcessCount, openTriage, saveProject, openProject, setUniformAll, reviewStats, refreshProcessed } from "./lib/store";
+import { redoZones, undoZones } from "./lib/history";
 import type { Uniform } from "./lib/types";
 import { crop, importModel, listModels, removeModel } from "./lib/processing";
 import GalleryGrid from "./components/GalleryGrid.vue";
@@ -13,8 +14,12 @@ import { pushError, pushSuccess, reportError } from "./lib/toast";
 onMounted(() => {
   listModels().catch((e) => reportError("Lecture des modeles YOLO impossible", e));
   window.addEventListener("keydown", onSaveKey);
+  window.addEventListener("keydown", onUndoKey);
 });
-onUnmounted(() => window.removeEventListener("keydown", onSaveKey));
+onUnmounted(() => {
+  window.removeEventListener("keydown", onSaveKey);
+  window.removeEventListener("keydown", onUndoKey);
+});
 
 const busy = computed(
   () => gallery.analyzing || gallery.processing || gallery.exporting || gallery.applying,
@@ -102,6 +107,7 @@ async function openFolder() {
 }
 
 const showExportDialog = ref(false);
+const exportBoxes = ref(false);
 const showNoBlurDialog = ref(false);
 
 async function runDetectBlur() {
@@ -113,14 +119,14 @@ async function exportWith(fullRes: boolean) {
   showExportDialog.value = false;
   try {
     const dir = await open({ directory: true, multiple: false });
-    if (typeof dir === "string") await exportAll(dir, fullRes);
+    if (typeof dir === "string") await exportAll(dir, fullRes, exportBoxes.value);
   } catch (e) {
     pushError("Echec de l'export");
     console.error("export failed", e);
   }
 }
 
-const PROJECT_FILTER = [{ name: "Projet Scanneur", extensions: ["scanproj"] }];
+const PROJECT_FILTER = [{ name: "Projet Cropy", extensions: ["cropy", "scanproj"] }];
 
 // Without `saveAs`, overwrites the current project file when there is one.
 async function saveProjectFile(saveAs = true) {
@@ -131,7 +137,7 @@ async function saveProjectFile(saveAs = true) {
         ? gallery.projectPath
         : await save({
             filters: PROJECT_FILTER,
-            defaultPath: gallery.projectPath ?? "projet.scanproj",
+            defaultPath: gallery.projectPath ?? "projet.cropy",
           });
     if (!path) return;
     await saveProject(path);
@@ -149,6 +155,24 @@ function onSaveKey(e: KeyboardEvent) {
   if (!e.repeat) saveProjectFile(e.shiftKey);
 }
 
+// Ctrl+Z / Ctrl+Shift+Z (or Ctrl+Y) on crop frames. In the detail view, undoing
+// an edit of another image opens that image so the change is visible.
+function onUndoKey(e: KeyboardEvent) {
+  if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+  const key = e.key.toLowerCase();
+  const redo = key === "y" || (key === "z" && e.shiftKey);
+  if (key !== "z" && !redo) return;
+  const t = e.target as HTMLElement | null;
+  if (t?.closest("textarea, input:not([type=range]):not([type=checkbox])")) return;
+  e.preventDefault();
+  if (gallery.applying) return;
+  const items = redo ? redoZones() : undoZones();
+  if (gallery.activeId && items.length === 1 && items[0].id !== gallery.activeId) {
+    gallery.activeId = items[0].id;
+  }
+  for (const it of items) if (it.id !== gallery.activeId) void refreshProcessed(it);
+}
+
 async function openProjectFile() {
   try {
     const selected = await open({ multiple: false, filters: PROJECT_FILTER });
@@ -164,7 +188,7 @@ async function openProjectFile() {
 <template>
   <div class="app">
     <header class="toolbar">
-      <span class="brand">Scanneur</span>
+      <span class="brand">Cropy</span>
       <button class="btn" @click="openFolder">Ouvrir un dossier</button>
       <button
         class="btn icon-btn"
@@ -213,7 +237,7 @@ async function openProjectFile() {
           <option :value="IMPORT">Importer un modele YOLO (.onnx)...</option>
         </select>
       </label>
-      <label v-if="crop.model" class="crop" title="Garder toutes les detections (planches de photos)">
+      <label v-if="crop.model" class="crop" title="Garder toutes les detections (planches de photos). Reglage par defaut, modifiable par dossier dans la galerie">
         <input type="checkbox" v-model="crop.multi" :disabled="busy" />
         Plusieurs zones
       </label>
@@ -302,6 +326,10 @@ async function openProjectFile() {
         <p class="modal-text">
           Choisissez la qualite des images exportees.
         </p>
+        <label class="modal-option" title="Ecrit recadrages.json dans le dossier d'export : coins et rectangle englobant de chaque zone, en pixels de l'image originale">
+          <input type="checkbox" v-model="exportBoxes" />
+          Exporter aussi les zones de recadrage (JSON)
+        </label>
         <div class="modal-actions">
           <button class="btn" @click="exportWith(false)">
             Qualite de travail
@@ -470,6 +498,14 @@ async function openProjectFile() {
   margin: 0 0 16px;
   font-size: 13px;
   color: var(--text-muted);
+}
+.modal-option {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 16px;
+  font-size: 13px;
+  cursor: pointer;
 }
 .modal-actions {
   display: flex;

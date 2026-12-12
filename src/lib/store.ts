@@ -15,6 +15,7 @@ import {
   workImage,
 } from "./processing";
 import { errorText, reportError } from "./toast";
+import { captureZones, clearHistory, recordZones } from "./history";
 
 function fail(item: ImageItem, kind: string, e: unknown): void {
   reportError(kind, e, item.filename);
@@ -26,7 +27,7 @@ const DEFAULT_BLUR_THRESHOLD = 300;
 
 export const gallery = reactive<{
   folder: string | null;
-  // .scanproj file the current work was last saved to or opened from.
+  // .cropy file the current work was last saved to or opened from.
   projectPath: string | null;
   items: ImageItem[];
   view: "grid" | "triage";
@@ -215,8 +216,10 @@ export async function loadFolder(folder: string): Promise<void> {
   gallery.view = "grid";
   gallery.activeId = null;
   gallery.items = [];
+  clearHistory();
   gallery.processed = false;
   collapsedFolders.clear();
+  crop.folderMulti = {};
   try {
     const t = performance.now();
     const files = await scanFolder(folder);
@@ -289,7 +292,7 @@ function pumpThumbs(): void {
       // Zones are set, so this never runs detection; cache hits return fast.
       if (needsProcessedThumb(item)) {
         try {
-          item.thumbProcessedPath = await processItem(item);
+          item.thumbProcessedPath = await processItem(item, folderOf(item));
         } catch (e) {
           fail(item, "Vignette recadree impossible", e);
         }
@@ -343,7 +346,7 @@ export async function processAll(label = "Traitement"): Promise<void> {
     item.status = "processing";
     try {
       // processItem auto-detects zones in the same pass when needed.
-      item.thumbProcessedPath = await processItem(item);
+      item.thumbProcessedPath = await processItem(item, folderOf(item));
       item.status = "done";
       item.error = undefined;
     } catch (e) {
@@ -361,7 +364,7 @@ export async function processAll(label = "Traitement"): Promise<void> {
 export async function refreshProcessed(item: ImageItem): Promise<void> {
   if (!item.thumbProcessedPath) return;
   try {
-    item.thumbProcessedPath = await processItem(item);
+    item.thumbProcessedPath = await processItem(item, folderOf(item));
   } catch (e) {
     fail(item, "Mise a jour de la vignette impossible", e);
   }
@@ -418,7 +421,7 @@ function folderTargets(folder: string): ImageItem[] {
 
 async function renderItem(item: ImageItem): Promise<void> {
   item.status = "processing";
-  item.thumbProcessedPath = await processItem(item);
+  item.thumbProcessedPath = await processItem(item, folderOf(item));
   item.status = "done";
   item.error = undefined;
 }
@@ -427,6 +430,7 @@ async function renderItem(item: ImageItem): Promise<void> {
 // covering the whole image, and its processed thumbnail is rendered.
 export async function resetFolderCrop(folder: string): Promise<void> {
   const todo = folderTargets(folder);
+  const before = captureZones(todo);
   gallery.applying = true;
   gallery.applyLabel = "Retour a l'image entiere";
   gallery.applyTotal = todo.length;
@@ -450,6 +454,7 @@ export async function resetFolderCrop(folder: string): Promise<void> {
     }
     gallery.applyDone++;
   });
+  recordZones(before);
   gallery.applying = false;
   if (todo.length) gallery.processed = true;
 }
@@ -461,7 +466,8 @@ async function runPreset(
   todo: ImageItem[],
   render: boolean,
 ): Promise<number> {
-  const spec = presetSpec(index);
+  presetSpec(index, "");
+  const before = captureZones(todo);
   gallery.applying = true;
   gallery.applyLabel = "Application du preset";
   gallery.applyTotal = todo.length;
@@ -469,7 +475,7 @@ async function runPreset(
   let failed = 0;
   await mapLimit(todo, CONCURRENCY, async (item) => {
     try {
-      const zones = await detectItem(item, spec);
+      const zones = await detectItem(item, presetSpec(index, folderOf(item)));
       if (zones.length) {
         item.zones = zones;
         item.presetIndex = index;
@@ -492,6 +498,7 @@ async function runPreset(
     }
     gallery.applyDone++;
   });
+  recordZones(before);
   gallery.applying = false;
   return failed;
 }
@@ -525,7 +532,7 @@ interface ProjectFile {
   folder: string | null;
   blurThreshold: number;
   thumbSize: number;
-  crop?: { model: string | null; multi: boolean };
+  crop?: { model: string | null; multi: boolean; folderMulti?: Record<string, boolean> };
   groupByFolder?: boolean;
   items: (ImageItem & { corners?: Corners | null })[];
 }
@@ -576,7 +583,7 @@ export async function saveProject(path: string): Promise<void> {
     folder: gallery.folder,
     blurThreshold: gallery.blurThreshold,
     thumbSize: gallery.thumbSize,
-    crop: { model: crop.model, multi: crop.multi },
+    crop: { model: crop.model, multi: crop.multi, folderMulti: { ...crop.folderMulti } },
     groupByFolder: gallery.groupByFolder,
     items: gallery.items.map(plainItem),
   };
@@ -606,10 +613,12 @@ export async function openProject(path: string): Promise<void> {
       blurScore: legacy ? 0 : it.blurScore,
       status: restoreStatus(it.status),
     }));
+    clearHistory();
     if (data.crop) {
       crop.model = data.crop.model;
       crop.multi = data.crop.multi;
     }
+    crop.folderMulti = { ...(data.crop?.folderMulti ?? {}) };
     gallery.view = "grid";
     gallery.activeId = null;
     gallery.processed = gallery.items.some((i) => i.status === "done");
@@ -622,11 +631,45 @@ export async function openProject(path: string): Promise<void> {
 // image is re-rendered natively at full resolution (slower). Otherwise we reuse
 // the working-resolution image already rendered (and cached) for the preview,
 // just copying it out, which is near-instant.
+// Crop boxes in original image pixels, one entry per exported file. A null
+// box means the image was exported uncropped.
+async function writeCropBoxes(outDir: string, items: ImageItem[]): Promise<void> {
+  const round = (v: number) => Math.round(v);
+  const images = items.map((item) => {
+    const count = Math.max(1, item.zones?.length ?? 0);
+    return {
+      source: relSegments(item).join("/"),
+      outputs: Array.from({ length: count }, (_, z) => {
+        const zone = item.zones?.[z];
+        const xs = zone?.map((p) => p.x) ?? [];
+        const ys = zone?.map((p) => p.y) ?? [];
+        return {
+          file: outSegments(item, z).join("/"),
+          corners: zone ? zone.map((p) => [round(p.x), round(p.y)]) : null,
+          bbox: zone
+            ? {
+                x: round(Math.min(...xs)),
+                y: round(Math.min(...ys)),
+                width: round(Math.max(...xs) - Math.min(...xs)),
+                height: round(Math.max(...ys) - Math.min(...ys)),
+              }
+            : null,
+        };
+      }),
+    };
+  });
+  const json = JSON.stringify({ version: 1, folder: gallery.folder, images }, null, 2);
+  const bytes = new TextEncoder().encode(json);
+  await writeFileBytes(await join(outDir, "recadrages.json"), bytes.buffer as ArrayBuffer);
+}
+
 export async function exportAll(
   outDir: string,
   fullRes: boolean,
+  withBoxes = false,
 ): Promise<void> {
   const todo = keptItems.value.filter((i) => i.status !== "error");
+  const exported: ImageItem[] = [];
   gallery.exporting = true;
   gallery.exportTotal = todo.length;
   gallery.exportDone = 0;
@@ -645,13 +688,22 @@ export async function exportAll(
         // processItem returns the working-resolution cache path, rendering it
         // on a miss; we then just copy that file to the export folder.
         for (let z = 0; z < count; z++) {
-          await copyFile(await processItem(item, z), paths[z]);
+          await copyFile(await processItem(item, folderOf(item), z), paths[z]);
         }
       }
+      exported.push(item);
     } catch (e) {
       fail(item, "Echec de l'export", e);
     }
     gallery.exportDone++;
   });
-  gallery.exporting = false;
+  try {
+    if (withBoxes && exported.length) {
+      const order = new Map(todo.map((item, i) => [item.id, i]));
+      exported.sort((a, b) => order.get(a.id)! - order.get(b.id)!);
+      await writeCropBoxes(outDir, exported);
+    }
+  } finally {
+    gallery.exporting = false;
+  }
 }

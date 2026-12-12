@@ -1,5 +1,5 @@
 {
-  "name": "scanneur",
+  "name": "cropy",
   "version": "0.1.0",
   "description": "Bulk preprocessing of scanned images",
   "type": "module",

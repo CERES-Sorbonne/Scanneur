@@ -11,9 +11,10 @@ import {
   refreshProcessed,
   stepDetail,
 } from "../lib/store";
-import { crop, detectItem, presetSpec, processPreview, workImage } from "../lib/processing";
+import { crop, detectItem, multiFor, presetSpec, processPreview, workImage } from "../lib/processing";
 import { readFileBytes, thumbUrl } from "../lib/thumbnails";
 import { errorText } from "../lib/toast";
+import { captureZones, recordZones } from "../lib/history";
 import { DETECT_PRESETS } from "../lib/types";
 import { presetIcons } from "../lib/presetIcons";
 import type { Corners, ImageItem, Point } from "../lib/types";
@@ -32,7 +33,7 @@ const paneH = ref(0);
 const dragging = ref(-1);
 // Index of the zone being edited and previewed (composites have several).
 const activeZone = ref(0);
-type DragMode = "corner" | "warp" | "edge" | "move" | "create";
+type DragMode = "corner" | "warp" | "edge" | "move" | "create" | "rotate";
 let mode: DragMode | null = null;
 
 const activeIndex = computed(() =>
@@ -71,6 +72,35 @@ function center(z: Point[]): Point {
   return { x: z.reduce((a, p) => a + p.x, 0) / 4, y: z.reduce((a, p) => a + p.y, 0) / 4 };
 }
 
+function midpoint(z: Point[], i: number): Point {
+  const b = z[(i + 1) % 4];
+  return { x: (z[i].x + b.x) / 2, y: (z[i].y + b.y) / 2 };
+}
+
+function outwardNormal(z: Point[], i: number): Point {
+  const a = z[i];
+  const b = z[(i + 1) % 4];
+  const len = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+  const n = { x: -(b.y - a.y) / len, y: (b.x - a.x) / len };
+  return dot(n, sub(midpoint(z, i), center(z))) < 0 ? { x: -n.x, y: -n.y } : n;
+}
+
+// Rotation handle: just outside corner i, along the bisector of its two
+// adjacent sides' outward normals.
+function rotateHandle(z: Point[], i: number): Point {
+  const a = outwardNormal(z, (i + 3) % 4);
+  const b = outwardNormal(z, i);
+  const v = { x: a.x + b.x, y: a.y + b.y };
+  const len = Math.hypot(v.x, v.y) || 1;
+  return addScaled(z[i], v, 16 / len);
+}
+
+const ROTATE_CURSOR = `url("data:image/svg+xml,${encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke-linecap="round" stroke-linejoin="round">'
+  + '<g stroke="#fff" stroke-width="4"><path d="M5 14a7 7 0 1 0 2-7"/><path d="M7 2v5h5"/></g>'
+  + '<g stroke="#000" stroke-width="2"><path d="M5 14a7 7 0 1 0 2-7"/><path d="M7 2v5h5"/></g></svg>',
+)}") 12 12, crosshair`;
+
 function fullRect(): Corners {
   return [
     { x: 0, y: 0 },
@@ -85,6 +115,15 @@ function setZone(c: Corners) {
   const item = activeItem.value;
   if (!item?.zones) return;
   item.zones.splice(activeZone.value, 1, c);
+}
+
+// Records the active item's frames as they were before `change`, for Ctrl+Z.
+function undoable(change: (item: ImageItem) => void) {
+  const item = activeItem.value;
+  if (!item) return;
+  const before = captureZones([item]);
+  change(item);
+  recordZones(before);
 }
 
 // Original dimensions when the pane shows the downscaled working image.
@@ -246,9 +285,62 @@ function startEdgeDrag(i: number, e: PointerEvent) {
 }
 
 function beginHandleDrag(i: number, e: PointerEvent) {
+  beginUndoable();
   dragging.value = i;
   dragStart = clampToImage(toImage(e));
   snapshot = [...zones.value[activeZone.value]] as Corners;
+}
+
+function rotateZone(z: Corners, c: Point, a: number): Corners {
+  const cos = Math.cos(a);
+  const sin = Math.sin(a);
+  return z.map((p) => {
+    const v = sub(p, c);
+    return { x: c.x + v.x * cos - v.y * sin, y: c.y + v.x * sin + v.y * cos };
+  }) as Corners;
+}
+
+let rotateCenter: Point = { x: 0, y: 0 };
+let rotateStartAngle = 0;
+
+const angleTo = (p: Point) => Math.atan2(p.y - rotateCenter.y, p.x - rotateCenter.x);
+
+// Rigid rotation about the zone centre, grabbed near the middle of a side.
+function startRotate(e: PointerEvent) {
+  e.preventDefault();
+  (e.currentTarget as Element).setPointerCapture?.(e.pointerId);
+  mode = "rotate";
+  beginUndoable();
+  snapshot = [...zones.value[activeZone.value]] as Corners;
+  rotateCenter = center(snapshot);
+  rotateStartAngle = angleTo(toImage(e));
+}
+
+// Shift snaps the rotation to 15 degree steps. Past the image border, the
+// largest fraction of the angle that keeps the zone inside is applied.
+function rotateTo(e: PointerEvent) {
+  if (!snapshot) return;
+  let a = angleTo(toImage(e)) - rotateStartAngle;
+  a = Math.atan2(Math.sin(a), Math.cos(a));
+  if (e.shiftKey) {
+    const step = Math.PI / 12;
+    a = Math.round(a / step) * step;
+  }
+  const base = snapshot;
+  const checkImage = withinImage(base);
+  const ok = (s: number) => !checkImage || withinImage(rotateZone(base, rotateCenter, a * s));
+  let s = 1;
+  if (!ok(1)) {
+    let lo = 0;
+    let hi = 1;
+    for (let k = 0; k < 16; k++) {
+      const mid = (lo + hi) / 2;
+      if (ok(mid)) lo = mid;
+      else hi = mid;
+    }
+    s = lo;
+  }
+  setZone(rotateZone(base, rotateCenter, a * s));
 }
 
 // Ctrl held: the corner moves freely, shown as a hand. Otherwise a diagonal
@@ -277,12 +369,18 @@ let last: Point = { x: 0, y: 0 };
 let anchor: Point = { x: 0, y: 0 };
 let dragStart: Point = { x: 0, y: 0 };
 let snapshot: Corners | null = null;
+let dragBefore: ReturnType<typeof captureZones> | null = null;
+
+function beginUndoable() {
+  dragBefore = activeItem.value ? captureZones([activeItem.value]) : null;
+}
 
 // Inside a zone: select it and move it whole (the active one wins when zones
 // overlap). Outside every zone: rubber-band a new rectangle for the active zone.
 function startOverlayDrag(e: PointerEvent) {
   if (!leftPane.value) return;
   e.preventDefault();
+  beginUndoable();
   const p = toImage(e);
   const hit = !zones.value.length
     ? -1
@@ -319,6 +417,11 @@ function onPointerMove(e: PointerEvent) {
 
   const cur = zones.value[activeZone.value];
   if (!cur) return;
+
+  if (mode === "rotate") {
+    rotateTo(e);
+    return;
+  }
 
   if (mode === "warp") {
     const next = [...cur] as Corners;
@@ -363,35 +466,38 @@ function endDrag() {
       else activeItem.value?.zones?.splice(activeZone.value, 1);
     }
   }
+  if (mode && dragBefore) recordZones(dragBefore);
+  dragBefore = null;
   mode = null;
   snapshot = null;
   dragging.value = -1;
 }
 
 function resetCorners() {
-  if (activeItem.value) {
-    activeItem.value.zones = [fullRect()];
-    activeItem.value.presetIndex = null;
+  undoable((item) => {
+    item.zones = [fullRect()];
+    item.presetIndex = null;
     activeZone.value = 0;
-  }
+  });
 }
 
 function addZone() {
-  const item = activeItem.value;
-  if (!item) return;
   const [w, h] = [natW.value, natH.value];
   const z = rectFrom({ x: w * 0.3, y: h * 0.3 }, { x: w * 0.7, y: h * 0.7 });
-  item.zones = [...(item.zones ?? []), z];
-  item.presetIndex = null;
-  activeZone.value = item.zones.length - 1;
+  undoable((item) => {
+    item.zones = [...(item.zones ?? []), z];
+    item.presetIndex = null;
+    activeZone.value = item.zones.length - 1;
+  });
 }
 
 function removeZone() {
-  const item = activeItem.value;
-  if (!item?.zones || item.zones.length < 2) return;
-  item.zones.splice(activeZone.value, 1);
-  item.presetIndex = null;
-  activeZone.value = Math.min(activeZone.value, item.zones.length - 1);
+  if ((activeItem.value?.zones?.length ?? 0) < 2) return;
+  undoable((item) => {
+    item.zones!.splice(activeZone.value, 1);
+    item.presetIndex = null;
+    activeZone.value = Math.min(activeZone.value, item.zones!.length - 1);
+  });
 }
 
 const presets = DETECT_PRESETS;
@@ -422,11 +528,13 @@ async function tryDetect(index: number | "yolo") {
   detecting.value = index;
   detectMsg.value = "";
   try {
-    const found = await detectItem(item, presetSpec(index));
+    const found = await detectItem(item, presetSpec(index, folderOf(item)));
     if (found.length) {
+      const before = captureZones([item]);
       item.zones = found;
       item.presetIndex = index;
       activeZone.value = 0;
+      recordZones(before);
     } else {
       detectMsg.value = "Aucun contour trouve";
     }
@@ -543,11 +651,30 @@ watch(
 // Space drops every zone so a fresh one can be drawn right away. Until one is
 // drawn the image counts as uncropped.
 function clearZones() {
-  const item = activeItem.value;
-  if (!item || mode) return;
-  item.zones = [];
-  item.presetIndex = null;
-  activeZone.value = 0;
+  if (mode) return;
+  undoable((item) => {
+    item.zones = [];
+    item.presetIndex = null;
+    activeZone.value = 0;
+  });
+}
+
+// Undo or redo can drop the active zone.
+watch(
+  () => zones.value.length,
+  (n) => {
+    if (activeZone.value >= n) activeZone.value = Math.max(0, n - 1);
+  },
+);
+
+// Keeps Ctrl+Z from reaching the global handler while a frame is being dragged.
+function blockUndoDuringDrag(e: KeyboardEvent) {
+  if (!mode || !(e.ctrlKey || e.metaKey)) return;
+  const key = e.key.toLowerCase();
+  if (key === "z" || key === "y") {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }
 }
 
 function onKey(e: KeyboardEvent) {
@@ -594,6 +721,7 @@ onMounted(() => {
   window.addEventListener("pointermove", onPointerMove);
   window.addEventListener("pointerup", endDrag);
   window.addEventListener("keydown", onKey);
+  window.addEventListener("keydown", blockUndoDuringDrag, true);
   window.addEventListener("keydown", trackCtrl);
   window.addEventListener("keyup", trackCtrl);
   window.addEventListener("blur", releaseCtrl);
@@ -605,6 +733,7 @@ onUnmounted(() => {
   window.removeEventListener("pointermove", onPointerMove);
   window.removeEventListener("pointerup", endDrag);
   window.removeEventListener("keydown", onKey);
+  window.removeEventListener("keydown", blockUndoDuringDrag, true);
   window.removeEventListener("keydown", trackCtrl);
   window.removeEventListener("keyup", trackCtrl);
   window.removeEventListener("blur", releaseCtrl);
@@ -658,6 +787,18 @@ onUnmounted(() => {
           />
           <circle
             v-for="(p, i) in screenZones[activeZone] ?? []"
+            :key="'r' + i"
+            class="rotate"
+            :cx="rotateHandle(screenZones[activeZone], i).x"
+            :cy="rotateHandle(screenZones[activeZone], i).y"
+            r="14"
+            :style="{ cursor: ROTATE_CURSOR }"
+            @pointerdown.stop="startRotate($event)"
+          >
+            <title>Glisser : pivoter le cadre. Maj : par pas de 15 degres</title>
+          </circle>
+          <circle
+            v-for="(p, i) in screenZones[activeZone] ?? []"
             :key="i"
             :cx="p.x"
             :cy="p.y"
@@ -709,7 +850,7 @@ onUnmounted(() => {
           class="btn"
           :class="{ active: activeItem.presetIndex === 'yolo' }"
           :disabled="detecting !== null"
-          :title="`YOLO : ${modelName}${crop.multi ? ' (plusieurs zones)' : ''}`"
+          :title="`YOLO : ${modelName}${multiFor(activeFolder) ? ' (plusieurs zones)' : ''}`"
           @click="tryDetect('yolo')"
         >
           {{ detecting === "yolo" ? "..." : "YOLO" }}
@@ -852,6 +993,11 @@ onUnmounted(() => {
 }
 .overlay .edge:hover {
   stroke: rgba(47, 111, 235, 0.35);
+}
+.overlay circle.rotate {
+  fill: transparent;
+  stroke: none;
+  pointer-events: all;
 }
 .overlay circle {
   fill: #fff;

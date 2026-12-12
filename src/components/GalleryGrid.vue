@@ -17,7 +17,7 @@ import {
 import { DETECT_PRESETS } from "../lib/types";
 import type { ImageItem } from "../lib/types";
 import { presetIcons } from "../lib/presetIcons";
-import { crop } from "../lib/processing";
+import { crop, multiFor } from "../lib/processing";
 import { reportError } from "../lib/toast";
 import { thumbUrl } from "../lib/thumbnails";
 
@@ -159,6 +159,13 @@ async function applyToFolder(
   }
 }
 
+// Flips the folder's single/multiple YOLO zones setting; a folder already
+// cropped by YOLO is re-detected so the change shows right away.
+async function toggleFolderMulti(folder: string, current: number | "yolo" | null) {
+  crop.folderMulti[folder] = !multiFor(folder);
+  if (current === "yolo") await applyToFolder(folder, "yolo", null);
+}
+
 function isRunning(folder: string, index: number | "yolo"): boolean {
   return running.value?.folder === folder && running.value.index === index;
 }
@@ -276,26 +283,6 @@ onUnmounted(() => {
         <span class="group-count">{{ h.count }}</span>
         <div class="group-presets" @click.stop>
           <button
-            class="preset-btn"
-            :class="{ viewed: h.allViewed }"
-            :title="h.allViewed ? 'Marquer ce dossier comme non vu' : 'Marquer tout ce dossier comme vu'"
-            @click="setViewed(h.items, !h.allViewed)"
-          >
-            <svg
-              viewBox="0 0 24 24"
-              width="14"
-              height="14"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            >
-              <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z" />
-              <circle cx="12" cy="12" r="3" />
-            </svg>
-          </button>
-          <button
             v-for="(p, i) in presets"
             :key="p.name"
             class="preset-btn"
@@ -332,7 +319,53 @@ onUnmounted(() => {
           >
             {{ isRunning(h.folder, "yolo") ? "..." : "YOLO" }}
           </button>
+          <button
+            v-if="crop.model"
+            class="preset-btn"
+            :class="{ active: multiFor(h.folder) }"
+            :disabled="busy"
+            :title="multiFor(h.folder)
+              ? 'YOLO : plusieurs zones par image dans ce dossier (cliquer pour une seule)'
+              : 'YOLO : une seule zone par image dans ce dossier (cliquer pour plusieurs)'"
+            @click="toggleFolderMulti(h.folder, h.preset)"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              width="14"
+              height="14"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <rect x="3" y="3" width="7" height="7" rx="1" />
+              <rect x="14" y="3" width="7" height="7" rx="1" />
+              <rect x="3" y="14" width="7" height="7" rx="1" />
+              <rect x="14" y="14" width="7" height="7" rx="1" />
+            </svg>
+          </button>
         </div>
+        <button
+          class="preset-btn group-viewed"
+          :class="{ viewed: h.allViewed }"
+          :title="h.allViewed ? 'Marquer ce dossier comme non vu' : 'Marquer tout ce dossier comme vu'"
+          @click.stop="setViewed(h.items, !h.allViewed)"
+        >
+          <svg
+            viewBox="0 0 24 24"
+            width="14"
+            height="14"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z" />
+            <circle cx="12" cy="12" r="3" />
+          </svg>
+        </button>
       </div>
       <div
         v-for="cell in visible.cells"
@@ -502,6 +535,10 @@ onUnmounted(() => {
   border-color: var(--accent);
   background: var(--accent);
   color: #fff;
+}
+.group-viewed {
+  flex-shrink: 0;
+  margin-left: auto;
 }
 .preset-btn.viewed {
   border-color: #2da44e;

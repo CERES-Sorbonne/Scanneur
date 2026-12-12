@@ -786,7 +786,7 @@ onUnmounted(() => {
             @pointerdown.stop="startEdgeDrag(i, $event)"
           />
           <circle
-            v-for="(p, i) in screenZones[activeZone] ?? []"
+            v-for="(_p, i) in screenZones[activeZone] ?? []"
             :key="'r' + i"
             class="rotate"
             :cx="rotateHandle(screenZones[activeZone], i).x"

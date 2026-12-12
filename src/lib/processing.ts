@@ -140,6 +140,34 @@ export async function listModels(): Promise<void> {
   }
 }
 
+// Models published in the GitHub releases, offered in the crop menu and
+// downloaded on first use.
+export interface RemoteModel {
+  file: string;
+  label: string;
+  url: string;
+  sizeMb: number;
+}
+
+export const REMOTE_MODELS: RemoteModel[] = [
+  {
+    file: "recadrage-strict-v2.onnx",
+    label: "Photos seules (strict)",
+    url: "https://github.com/CERES-Sorbonne/Scanneur/releases/download/models-v1/recadrage-strict-v2.onnx",
+    sizeMb: 36,
+  },
+];
+
+export function fileName(path: string): string {
+  return path.split(/[\\/]/).pop() ?? path;
+}
+
+export async function downloadModel(m: RemoteModel): Promise<ModelInfo> {
+  const info = await invoke<ModelInfo>("download_model", { url: m.url, file: m.file });
+  await listModels();
+  return info;
+}
+
 export async function importModel(src: string): Promise<ModelInfo> {
   const info = await invoke<ModelInfo>("import_model", { src });
   await listModels();

@@ -310,6 +310,52 @@ async fn import_model(
     .await
 }
 
+// Models offered for download live in this repository's GitHub releases.
+const MODEL_URL_PREFIX: &str = "https://github.com/CERES-Sorbonne/Scanneur/releases/download/";
+
+// Downloads a catalog model into the app's model folder, keeping it only if it
+// loads. The partial file never has the .onnx extension, so list_models skips it.
+#[tauri::command]
+async fn download_model(
+    dir: State<'_, yolo::ModelsDir>,
+    models: State<'_, Arc<yolo::Models>>,
+    url: String,
+    file: String,
+) -> Result<yolo::ModelInfo, String> {
+    let dir = dir.0.clone();
+    let models = models.inner().clone();
+    blocking(move || {
+        if !url.starts_with(MODEL_URL_PREFIX) {
+            return Err("adresse de modele non autorisee".into());
+        }
+        if file.contains(['/', '\\']) || !file.to_ascii_lowercase().ends_with(".onnx") {
+            return Err("nom de fichier invalide".into());
+        }
+        let dst = dir.join(&file);
+        let part = dir.join(format!("{file}.part"));
+        let res = (|| {
+            let resp = ureq::get(&url).call().map_err(err)?;
+            let mut reader = resp.into_body().into_reader();
+            let mut out = std::fs::File::create(&part).map_err(err)?;
+            std::io::copy(&mut reader, &mut out).map_err(err)?;
+            out.sync_all().map_err(err)?;
+            std::fs::rename(&part, &dst).map_err(err)
+        })();
+        if let Err(e) = res {
+            let _ = std::fs::remove_file(&part);
+            return Err(format!("telechargement impossible : {e}"));
+        }
+        let dst_s = path_string(dst.clone());
+        yolo::forget(&models, &dst_s);
+        if let Err(e) = yolo::get(&models, &dst_s) {
+            let _ = std::fs::remove_file(&dst);
+            return Err(e);
+        }
+        yolo::info(&dst)
+    })
+    .await
+}
+
 #[tauri::command]
 async fn remove_model(models: State<'_, Arc<yolo::Models>>, path: String) -> Result<(), String> {
     yolo::forget(&models, &path);
@@ -346,6 +392,7 @@ pub fn run() {
             export_image,
             list_models,
             import_model,
+            download_model,
             remove_model
         ])
         .run(tauri::generate_context!())

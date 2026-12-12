@@ -4,7 +4,15 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import { gallery, keptItems, loadFolder, processAll, blurryCount, detectBlur, exportAll, toProcessCount, openTriage, saveProject, openProject, setUniformAll, reviewStats, refreshProcessed } from "./lib/store";
 import { redoZones, undoZones } from "./lib/history";
 import type { Uniform } from "./lib/types";
-import { crop, importModel, listModels, removeModel } from "./lib/processing";
+import {
+  crop,
+  downloadModel,
+  fileName,
+  importModel,
+  listModels,
+  removeModel,
+  REMOTE_MODELS,
+} from "./lib/processing";
 import GalleryGrid from "./components/GalleryGrid.vue";
 import BlurTriage from "./components/BlurTriage.vue";
 import DetailView from "./components/DetailView.vue";
@@ -39,13 +47,36 @@ async function onUniformChange(e: Event) {
 }
 
 const IMPORT = "__import";
+const DOWNLOAD = "__download:";
+
+// Catalog models not installed yet, offered for download in the menu.
+const remoteModels = computed(() =>
+  REMOTE_MODELS.filter((r) => !crop.models.some((m) => fileName(m.path) === r.file)),
+);
+function modelLabel(path: string, name: string): string {
+  return REMOTE_MODELS.find((r) => r.file === fileName(path))?.label ?? name;
+}
+const downloading = ref(false);
 
 // Picking a model only changes the automatic crop of images that have no zones
 // yet; the detail view applies it to the current image and to the others.
 async function onCropChange(e: Event) {
   const select = e.target as HTMLSelectElement;
   const value = select.value;
-  if (value === IMPORT) {
+  if (value.startsWith(DOWNLOAD)) {
+    const remote = REMOTE_MODELS.find((r) => r.file === value.slice(DOWNLOAD.length));
+    select.value = crop.model ?? "";
+    if (!remote) return;
+    downloading.value = true;
+    try {
+      crop.model = (await downloadModel(remote)).path;
+      pushSuccess(`Modele "${remote.label}" telecharge`);
+    } catch (err) {
+      reportError("Telechargement du modele impossible", err);
+    } finally {
+      downloading.value = false;
+    }
+  } else if (value === IMPORT) {
     try {
       const src = await open({
         multiple: false,
@@ -229,10 +260,14 @@ async function openProjectFile() {
       </button>
       <label class="crop" title="Recadrage automatique des images qui n'ont pas encore de zone">
         Recadrage
-        <select :value="crop.model ?? ''" :disabled="busy" @change="onCropChange">
+        <select :value="crop.model ?? ''" :disabled="busy || downloading" @change="onCropChange">
+          <option v-if="downloading" :value="crop.model ?? ''">Telechargement...</option>
           <option value="">Classique</option>
           <option v-for="m in crop.models" :key="m.path" :value="m.path">
-            YOLO : {{ m.name }}
+            YOLO : {{ modelLabel(m.path, m.name) }}
+          </option>
+          <option v-for="r in remoteModels" :key="r.file" :value="DOWNLOAD + r.file">
+            YOLO : {{ r.label }} (a telecharger, {{ r.sizeMb }} Mo)
           </option>
           <option :value="IMPORT">Importer un modele YOLO (.onnx)...</option>
         </select>

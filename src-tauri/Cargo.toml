@@ -28,6 +28,7 @@ image = "0.25"
 imageproc = "0.25"
 jpeg-encoder = { version = "0.7.1", features = ["simd"] }
 tract-onnx = "0.23"
+ureq = "3"
 
 # Optimize dependencies even in dev builds: image decoding is unusably slow when
 # the image crate is compiled unoptimized.

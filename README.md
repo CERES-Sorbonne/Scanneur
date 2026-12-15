@@ -41,6 +41,8 @@ pip install ultralytics
 yolo export model=mon_modele.pt format=onnx
 ```
 
+Pour entraîner un modèle à partir des recadrages d'un projet `.cropy`, voir [scripts-yolo/README.md](scripts-yolo/README.md).
+
 Sont pris en charge les modèles de détection, OBB (boîtes orientées, qui donnent l'angle) et de segmentation (seule la boîte est utilisée), y compris les sorties sans NMS de YOLOv10 et suivants. Par défaut seule la meilleure détection est gardée ; cochez **Plusieurs zones** pour garder toutes les détections (planches).
 
 ### Uniformiser

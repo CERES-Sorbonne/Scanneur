@@ -2,7 +2,9 @@
 
 Application de bureau pour préparer des lots d'images scannées : recadrage automatique, redressement, détection du flou, uniformisation et export.
 
-![Cropy](docs/capture.png)
+![Galerie : photos recadrées, groupées par dossier](docs/galerie.png)
+
+![Vue détail : une planche découpée en quatre zones](docs/detail.png)
 
 ## Pourquoi
 

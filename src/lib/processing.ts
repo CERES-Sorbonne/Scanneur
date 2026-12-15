@@ -180,15 +180,16 @@ export async function removeModel(path: string): Promise<void> {
 }
 
 // Runs `fn` over items with bounded concurrency so we never read the whole
-// folder into memory at once.
+// folder into memory at once. Once `stop` returns true no new item starts.
 export async function mapLimit<T>(
   items: T[],
   limit: number,
   fn: (item: T) => Promise<void>,
+  stop?: () => boolean,
 ): Promise<void> {
   let next = 0;
   async function worker() {
-    while (next < items.length) {
+    while (next < items.length && !stop?.()) {
       await fn(items[next++]);
     }
   }

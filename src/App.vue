@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { gallery, keptItems, loadFolder, processAll, blurryCount, detectBlur, exportAll, toProcessCount, openTriage, saveProject, openProject, setUniformAll, reviewStats, refreshProcessed } from "./lib/store";
+import { gallery, keptItems, loadFolder, processAll, blurryCount, detectBlur, exportAll, toProcessCount, openTriage, saveProject, openProject, setUniformAll, reviewStats, refreshProcessed, stopTask } from "./lib/store";
 import { redoZones, undoZones } from "./lib/history";
 import type { Uniform } from "./lib/types";
 import {
@@ -317,6 +317,14 @@ async function openProjectFile() {
       <span class="progressbar-label">
         {{ progress.label }} {{ progress.done }}/{{ progress.total }} ({{ progressPct }}%)
       </span>
+      <button
+        class="progressbar-stop"
+        :disabled="gallery.stopping"
+        title="Arreter apres les images en cours"
+        @click="stopTask"
+      >
+        {{ gallery.stopping ? "Arret..." : "Arreter" }}
+      </button>
     </div>
 
     <div v-if="keptItems.length > 0" class="reviewbar">
@@ -468,6 +476,26 @@ async function openProjectFile() {
   height: 100%;
   background: var(--accent);
   transition: width 0.2s ease;
+}
+.progressbar-stop {
+  position: absolute;
+  right: 6px;
+  top: 2px;
+  bottom: 2px;
+  padding: 0 8px;
+  font-size: 11px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel);
+  color: var(--text);
+  cursor: pointer;
+}
+.progressbar-stop:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+.progressbar-stop:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 .progressbar-label {
   position: absolute;

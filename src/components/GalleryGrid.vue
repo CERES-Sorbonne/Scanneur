@@ -4,6 +4,7 @@ import {
   applyPresetToFolder,
   collapsedFolders,
   displayItems,
+  folderOf,
   resetFolderCrop,
   setViewed,
   folderCount,
@@ -17,7 +18,7 @@ import {
 import { DETECT_PRESETS } from "../lib/types";
 import type { ImageItem } from "../lib/types";
 import { presetIcons } from "../lib/presetIcons";
-import { crop, multiFor } from "../lib/processing";
+import { crop, multiFor, processItem, workImage } from "../lib/processing";
 import { reportError } from "../lib/toast";
 import { thumbUrl } from "../lib/thumbnails";
 
@@ -50,7 +51,8 @@ type Row =
       kind: "header";
       top: number;
       h: number;
-      folder: string;
+      // Null for the single header over every image when grouping is off.
+      folder: string | null;
       count: number;
       collapsed: boolean;
       // Preset shared by every image of the group, null when mixed or manual.
@@ -60,32 +62,31 @@ type Row =
     }
   | { kind: "cells"; top: number; h: number; items: ImageItem[] };
 
-// Flat list of rows with their offsets: one header per folder group when
-// grouping is on, then that group's images wrapped into rows (none when the
-// group is collapsed).
+// Flat list of rows with their offsets: one header per folder group (a single
+// one over every image when grouping is off), then that group's images wrapped
+// into rows (none when the group is collapsed).
 const layout = computed(() => {
   const cols = columns.value;
   const rows: Row[] = [];
   let y = PAD;
   for (const g of folderGroups.value) {
-    if (gallery.groupByFolder) {
-      const collapsed = collapsedFolders.has(g.folder);
-      const first = g.items[0]?.presetIndex ?? null;
-      const preset = g.items.every((i) => i.presetIndex === first) ? first : null;
-      rows.push({
-        kind: "header",
-        top: y,
-        h: HEADER_H,
-        folder: g.folder,
-        count: g.items.length,
-        collapsed,
-        preset,
-        allViewed: g.items.every((i) => i.viewed),
-        items: g.items,
-      });
-      y += HEADER_H;
-      if (collapsed) continue;
-    }
+    const folder = gallery.groupByFolder ? g.folder : null;
+    const collapsed = folder !== null && collapsedFolders.has(folder);
+    const first = g.items[0]?.presetIndex ?? null;
+    const preset = g.items.every((i) => i.presetIndex === first) ? first : null;
+    rows.push({
+      kind: "header",
+      top: y,
+      h: HEADER_H,
+      folder,
+      count: g.items.length,
+      collapsed,
+      preset,
+      allViewed: g.items.every((i) => i.viewed),
+      items: g.items,
+    });
+    y += HEADER_H;
+    if (collapsed) continue;
     for (let i = 0; i < g.items.length; i += cols) {
       rows.push({ kind: "cells", top: y, h: rowStride.value, items: g.items.slice(i, i + cols) });
       y += rowStride.value;
@@ -134,11 +135,16 @@ const busy = computed(
   () => gallery.applying || gallery.processing || gallery.analyzing || gallery.exporting,
 );
 // Preset currently being applied from a folder header, for its spinner.
-const running = ref<{ folder: string; index: number | "yolo" } | null>(null);
+const running = ref<{ folder: string | null; index: number | "yolo" } | null>(null);
+
+function groupName(folder: string | null): string {
+  if (folder === null) return "Toutes les images";
+  return folder || "Dossier racine";
+}
 
 // Clicking the preset the whole folder already uses undoes it (full images).
 async function applyToFolder(
-  folder: string,
+  folder: string | null,
   index: number | "yolo",
   current: number | "yolo" | null,
 ) {
@@ -150,7 +156,8 @@ async function applyToFolder(
     }
     const failed = await applyPresetToFolder(index, folder);
     if (failed) {
-      reportError(`${failed} image(s) sans contour dans ${folder || "le dossier racine"}`);
+      const where = folder === null ? "" : ` dans ${folder || "le dossier racine"}`;
+      reportError(`${failed} image(s) sans contour${where}`);
     }
   } catch (e) {
     reportError("Application du preset impossible", e);
@@ -166,7 +173,11 @@ async function toggleFolderMulti(folder: string, current: number | "yolo" | null
   if (current === "yolo") await applyToFolder(folder, "yolo", null);
 }
 
-function isRunning(folder: string, index: number | "yolo"): boolean {
+function onHeaderClick(folder: string | null) {
+  if (folder !== null) toggleFolder(folder);
+}
+
+function isRunning(folder: string | null, index: number | "yolo"): boolean {
   return running.value?.folder === folder && running.value.index === index;
 }
 
@@ -210,10 +221,58 @@ function clearSelection() {
 }
 
 function onKey(e: KeyboardEvent) {
+  if (e.key === "Control" || e.key === "Meta") ctrlHeld.value = true;
   if (e.key === "Escape" && selected.value.size) clearSelection();
 }
 
+// Ctrl held over a thumbnail: large side by side view of the original and the
+// processed result (one image per zone). The overlay ignores the pointer so
+// hovering stays on the thumbnail underneath. Only a real Control keydown turns
+// it on: trackpad gestures can report ctrlKey on pointer events without it.
+const ctrlHeld = ref(false);
+const hovered = ref<ImageItem | null>(null);
+const peek = ref<{ id: string; original: string; zones: string[] } | null>(null);
+let peekSeq = 0;
+
+function onKeyUp(e: KeyboardEvent) {
+  ctrlHeld.value = e.ctrlKey || e.metaKey;
+}
+
+function onBlur() {
+  ctrlHeld.value = false;
+}
+
+function onThumbMove(item: ImageItem, e: MouseEvent) {
+  hovered.value = item;
+  if (!e.ctrlKey && !e.metaKey) ctrlHeld.value = false;
+}
+
+const peekItem = computed(() => (ctrlHeld.value ? hovered.value : null));
+
+watch(peekItem, async (item) => {
+  const seq = ++peekSeq;
+  if (!item) {
+    peek.value = null;
+    return;
+  }
+  if (peek.value?.id === item.id) return;
+  peek.value = null;
+  try {
+    const original = thumbUrl((await workImage(item.path)).path);
+    const zones: string[] = [];
+    if (item.zones && item.status !== "processing") {
+      for (let z = 0; z < item.zones.length; z++) {
+        zones.push(thumbUrl(await processItem(item, folderOf(item), z)));
+      }
+    }
+    if (seq === peekSeq) peek.value = { id: item.id, original, zones };
+  } catch (e) {
+    if (seq === peekSeq) reportError("Apercu impossible", e, item.filename);
+  }
+});
+
 function onScroll() {
+  hovered.value = null;
   if (root.value) scrollTop.value = root.value.scrollTop;
 }
 
@@ -228,17 +287,21 @@ onMounted(() => {
   });
   ro.observe(el);
   window.addEventListener("keydown", onKey);
+  window.addEventListener("keyup", onKeyUp);
+  window.addEventListener("blur", onBlur);
 });
 onUnmounted(() => {
   ro?.disconnect();
   window.removeEventListener("keydown", onKey);
+  window.removeEventListener("keyup", onKeyUp);
+  window.removeEventListener("blur", onBlur);
 });
 </script>
 
 <template>
   <div class="grid-wrap">
     <div class="hints">
-      <span>Survolez une image pour voir l'originale</span>
+      <span>Survolez une image pour voir l'originale, avec Ctrl pour l'agrandir</span>
       <span>Cliquez sur une image pour modifier son traitement</span>
       <label v-if="folderCount > 1" class="toggle">
         <input type="checkbox" v-model="gallery.groupByFolder" />
@@ -270,16 +333,17 @@ onUnmounted(() => {
     <div class="canvas" :style="{ height: layout.height + 'px' }">
       <div
         v-for="h in visible.headers"
-        :key="'h:' + h.folder"
+        :key="h.folder === null ? 'all' : 'h:' + h.folder"
         class="group-header"
+        :class="{ static: h.folder === null }"
         :style="{ top: h.top + 'px', left: PAD + 'px', right: PAD + 'px', height: h.h - 10 + 'px' }"
-        :title="h.folder || 'Dossier racine'"
-        @click="toggleFolder(h.folder)"
+        :title="groupName(h.folder)"
+        @click="onHeaderClick(h.folder)"
       >
-        <svg class="chevron" :class="{ collapsed: h.collapsed }" viewBox="0 0 16 16" width="12" height="12">
+        <svg v-if="h.folder !== null" class="chevron" :class="{ collapsed: h.collapsed }" viewBox="0 0 16 16" width="12" height="12">
           <path d="M4 6l4 4 4-4" />
         </svg>
-        <span class="group-name">{{ h.folder || "Dossier racine" }}</span>
+        <span class="group-name">{{ groupName(h.folder) }}</span>
         <span class="group-count">{{ h.count }}</span>
         <div class="group-presets" @click.stop>
           <button
@@ -289,8 +353,8 @@ onUnmounted(() => {
             :class="{ active: h.preset === i }"
             :disabled="busy"
             :title="h.preset === i
-              ? `${p.name} : retirer le recadrage de ce dossier`
-              : `${p.name} : appliquer a ce dossier`"
+              ? `${p.name} : retirer le recadrage ${h.folder === null ? 'de toutes les images' : 'de ce dossier'}`
+              : `${p.name} : appliquer ${h.folder === null ? 'a toutes les images' : 'a ce dossier'}`"
             @click="applyToFolder(h.folder, i, h.preset)"
           >
             <span v-if="isRunning(h.folder, i)" class="dots">...</span>
@@ -313,14 +377,14 @@ onUnmounted(() => {
             :class="{ active: h.preset === 'yolo' }"
             :disabled="busy"
             :title="h.preset === 'yolo'
-              ? 'YOLO : retirer le recadrage de ce dossier'
-              : 'YOLO : appliquer a ce dossier'"
+              ? `YOLO : retirer le recadrage ${h.folder === null ? 'de toutes les images' : 'de ce dossier'}`
+              : `YOLO : appliquer ${h.folder === null ? 'a toutes les images' : 'a ce dossier'}`"
             @click="applyToFolder(h.folder, 'yolo', h.preset)"
           >
             {{ isRunning(h.folder, "yolo") ? "..." : "YOLO" }}
           </button>
           <button
-            v-if="crop.model"
+            v-if="crop.model && h.folder !== null"
             class="preset-btn"
             :class="{ active: multiFor(h.folder) }"
             :disabled="busy"
@@ -349,7 +413,9 @@ onUnmounted(() => {
         <button
           class="preset-btn group-viewed"
           :class="{ viewed: h.allViewed }"
-          :title="h.allViewed ? 'Marquer ce dossier comme non vu' : 'Marquer tout ce dossier comme vu'"
+          :title="h.folder === null
+            ? (h.allViewed ? 'Marquer toutes les images comme non vues' : 'Marquer toutes les images comme vues')
+            : (h.allViewed ? 'Marquer ce dossier comme non vu' : 'Marquer tout ce dossier comme vu')"
           @click.stop="setViewed(h.items, !h.allViewed)"
         >
           <svg
@@ -382,6 +448,8 @@ onUnmounted(() => {
           :class="{ busy: cell.item.status === 'processing', selected: selected.has(cell.item.id) }"
           :title="cell.item.error"
           @click="onThumbClick(cell.item, $event)"
+          @mousemove="onThumbMove(cell.item, $event)"
+          @mouseleave="hovered = null"
         >
           <template v-if="cell.item.thumbProcessedPath">
             <img class="layer" :src="thumbUrl(cell.item.thumbProcessedPath)" :alt="cell.item.filename" />
@@ -418,6 +486,24 @@ onUnmounted(() => {
         </div>
       </div>
     </div>
+    </div>
+    <div v-if="peekItem" class="peek">
+      <div class="peek-pane">
+        <span class="peek-label">Originale</span>
+        <img v-if="peek" :src="peek.original" :alt="peekItem.filename" />
+        <span v-else class="peek-empty">...</span>
+      </div>
+      <div class="peek-pane">
+        <span class="peek-label">Resultat</span>
+        <template v-if="peek">
+          <div v-if="peek.zones.length" class="peek-zones">
+            <img v-for="(z, i) in peek.zones" :key="i" :src="z" :alt="peekItem.filename" />
+          </div>
+          <span v-else class="peek-empty">Pas encore recadree</span>
+        </template>
+        <span v-else class="peek-empty">...</span>
+      </div>
+      <span class="peek-name">{{ peekItem.filename }}</span>
     </div>
   </div>
 </template>
@@ -477,6 +563,12 @@ onUnmounted(() => {
 }
 .group-header:hover {
   color: var(--accent);
+}
+.group-header.static {
+  cursor: default;
+}
+.group-header.static:hover {
+  color: var(--text);
 }
 .chevron {
   flex-shrink: 0;
@@ -677,6 +769,64 @@ onUnmounted(() => {
   display: flex;
   gap: 10px;
   color: var(--text);
+}
+.peek {
+  position: fixed;
+  inset: 24px;
+  z-index: 800;
+  display: flex;
+  gap: 16px;
+  padding: 16px 16px 36px;
+  background: rgba(0, 0, 0, 0.85);
+  border-radius: 8px;
+  pointer-events: none;
+}
+.peek-pane {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+.peek-pane > img {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  object-fit: contain;
+}
+.peek-zones {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  gap: 8px;
+}
+.peek-zones img {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 100%;
+  object-fit: contain;
+}
+.peek-label,
+.peek-name {
+  color: #ddd;
+  font-size: 12px;
+}
+.peek-name {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 10px;
+  text-align: center;
+}
+.peek-empty {
+  color: #aaa;
+  font-size: 13px;
+  flex: 1;
+  display: flex;
+  align-items: center;
 }
 .done-check {
   flex-shrink: 0;

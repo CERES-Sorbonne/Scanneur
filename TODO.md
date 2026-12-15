@@ -1,3 +1,0 @@
-- verifier le seuil de flou par defaut (300) et la detection de planches sur de vrais scans
-- actuellement on ne peut pas appliquer un yolo sur toutes les images si il n'y a pas de sous dossier pour grouper, il faut cliquer sur une image, faire yolo, puis appliquer à toutes les images
-- quand ctrl est maintenu au dessus d'une image de la grille, on affiche en grand une preview side by side de l'image et de sa transformation

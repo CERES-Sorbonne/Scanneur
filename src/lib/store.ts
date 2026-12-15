@@ -51,6 +51,7 @@ export const gallery = reactive<{
   applyLabel: string;
   processed: boolean;
   groupByFolder: boolean;
+  stopping: boolean;
 }>({
   folder: null,
   projectPath: null,
@@ -79,7 +80,52 @@ export const gallery = reactive<{
   // True once a processing pass has been launched, gates the export button.
   processed: false,
   groupByFolder: false,
+  // Stop requested on the running batch, which ends once in-flight images finish.
+  stopping: false,
 });
+
+let epoch = 0;
+
+// mapLimit for the long batch tasks, calling `tick` after each image. The stop
+// button ends the batch once the in-flight images are done; opening another
+// folder or project abandons it at once. Returns false when abandoned: the
+// caller must then leave the gallery state alone, it belongs to the new work.
+async function runBatch<T>(
+  items: T[],
+  limit: number,
+  fn: (item: T) => Promise<void>,
+  tick: () => void,
+): Promise<boolean> {
+  const e = epoch;
+  gallery.stopping = false;
+  await mapLimit(
+    items,
+    limit,
+    async (item) => {
+      await fn(item);
+      if (epoch === e) tick();
+    },
+    () => gallery.stopping || epoch !== e,
+  );
+  if (epoch !== e) return false;
+  gallery.stopping = false;
+  return true;
+}
+
+export function stopTask(): void {
+  gallery.stopping = true;
+}
+
+function abandonTasks(): void {
+  epoch++;
+  gallery.stopping = false;
+  gallery.analyzing = false;
+  gallery.processing = false;
+  gallery.exporting = false;
+  gallery.applying = false;
+  for (const it of thumbWaiting) thumbInflight.delete(it.id);
+  thumbWaiting.length = 0;
+}
 
 // Non-ignored images, the working set shown in the grid and detail view.
 export const keptItems = computed(() =>
@@ -210,6 +256,7 @@ function makeItem(path: string, filename: string, mtime: number): ImageItem {
 }
 
 export async function loadFolder(folder: string): Promise<void> {
+  abandonTasks();
   gallery.loading = true;
   gallery.folder = folder;
   gallery.projectPath = null;
@@ -316,15 +363,20 @@ export async function detectBlur(): Promise<void> {
   gallery.analyzing = true;
   gallery.analyzeTotal = toScore.length;
   gallery.analyzeDone = 0;
-  await mapLimit(toScore, CONCURRENCY, async (item) => {
-    try {
-      item.blurScore = await blurItem(item);
-    } catch (e) {
-      fail(item, "Analyse du flou impossible", e);
-      item.status = "error";
-    }
-    gallery.analyzeDone++;
-  });
+  const kept = await runBatch(
+    toScore,
+    CONCURRENCY,
+    async (item) => {
+      try {
+        item.blurScore = await blurItem(item);
+      } catch (e) {
+        fail(item, "Analyse du flou impossible", e);
+        item.status = "error";
+      }
+    },
+    () => gallery.analyzeDone++,
+  );
+  if (!kept) return;
   for (const it of gallery.items) {
     it.isBlurry = it.blurScore > 0 && it.blurScore < gallery.blurThreshold;
     it.ignored = it.isBlurry;
@@ -342,19 +394,24 @@ export async function processAll(label = "Traitement"): Promise<void> {
   gallery.processLabel = label;
   gallery.processTotal = todo.length;
   gallery.processDone = 0;
-  await mapLimit(todo, CONCURRENCY, async (item) => {
-    item.status = "processing";
-    try {
-      // processItem auto-detects zones in the same pass when needed.
-      item.thumbProcessedPath = await processItem(item, folderOf(item));
-      item.status = "done";
-      item.error = undefined;
-    } catch (e) {
-      fail(item, "Traitement impossible", e);
-      item.status = "error";
-    }
-    gallery.processDone++;
-  });
+  const kept = await runBatch(
+    todo,
+    CONCURRENCY,
+    async (item) => {
+      item.status = "processing";
+      try {
+        // processItem auto-detects zones in the same pass when needed.
+        item.thumbProcessedPath = await processItem(item, folderOf(item));
+        item.status = "done";
+        item.error = undefined;
+      } catch (e) {
+        fail(item, "Traitement impossible", e);
+        item.status = "error";
+      }
+    },
+    () => gallery.processDone++,
+  );
+  if (!kept) return;
   gallery.processing = false;
   gallery.processed = true;
 }
@@ -401,11 +458,12 @@ export async function applyPresetToOthers(
   return runPreset(index, presetTargets(except, folder), false);
 }
 
-// Grid shortcut: runs a preset over every kept image of one subfolder and
-// renders their processed thumbnails, so the crop can be judged at a glance.
+// Grid shortcut: runs a preset over every kept image of one subfolder (all of
+// them with a null folder) and renders their processed thumbnails, so the crop
+// can be judged at a glance.
 export async function applyPresetToFolder(
   index: number | "yolo",
-  folder: string,
+  folder: string | null,
 ): Promise<number> {
   const todo = folderTargets(folder);
   const failed = await runPreset(index, todo, true);
@@ -413,9 +471,9 @@ export async function applyPresetToFolder(
   return failed;
 }
 
-function folderTargets(folder: string): ImageItem[] {
+function folderTargets(folder: string | null): ImageItem[] {
   return keptItems.value.filter(
-    (i) => i.status !== "error" && folderOf(i) === folder,
+    (i) => i.status !== "error" && (folder === null || folderOf(i) === folder),
   );
 }
 
@@ -426,34 +484,39 @@ async function renderItem(item: ImageItem): Promise<void> {
   item.error = undefined;
 }
 
-// Undoes a folder's crop: every kept image of the subfolder gets one zone
-// covering the whole image, and its processed thumbnail is rendered.
-export async function resetFolderCrop(folder: string): Promise<void> {
+// Undoes a folder's crop (every kept image with a null folder): each image
+// gets one zone covering it whole, and its processed thumbnail is rendered.
+export async function resetFolderCrop(folder: string | null): Promise<void> {
   const todo = folderTargets(folder);
   const before = captureZones(todo);
   gallery.applying = true;
   gallery.applyLabel = "Retour a l'image entiere";
   gallery.applyTotal = todo.length;
   gallery.applyDone = 0;
-  await mapLimit(todo, CONCURRENCY, async (item) => {
-    try {
-      const { width, height } = await workImage(item.path);
-      item.zones = [
-        [
-          { x: 0, y: 0 },
-          { x: width, y: 0 },
-          { x: width, y: height },
-          { x: 0, y: height },
-        ],
-      ];
-      item.presetIndex = null;
-      await renderItem(item);
-    } catch (e) {
-      fail(item, "Retour a l'image entiere impossible", e);
-      if (item.status === "processing") item.status = "error";
-    }
-    gallery.applyDone++;
-  });
+  const kept = await runBatch(
+    todo,
+    CONCURRENCY,
+    async (item) => {
+      try {
+        const { width, height } = await workImage(item.path);
+        item.zones = [
+          [
+            { x: 0, y: 0 },
+            { x: width, y: 0 },
+            { x: width, y: height },
+            { x: 0, y: height },
+          ],
+        ];
+        item.presetIndex = null;
+        await renderItem(item);
+      } catch (e) {
+        fail(item, "Retour a l'image entiere impossible", e);
+        if (item.status === "processing") item.status = "error";
+      }
+    },
+    () => gallery.applyDone++,
+  );
+  if (!kept) return;
   recordZones(before);
   gallery.applying = false;
   if (todo.length) gallery.processed = true;
@@ -473,31 +536,36 @@ async function runPreset(
   gallery.applyTotal = todo.length;
   gallery.applyDone = 0;
   let failed = 0;
-  await mapLimit(todo, CONCURRENCY, async (item) => {
-    try {
-      const zones = await detectItem(item, presetSpec(index, folderOf(item)));
-      if (zones.length) {
-        item.zones = zones;
-        item.presetIndex = index;
-        if (render) {
-          await renderItem(item);
+  const kept = await runBatch(
+    todo,
+    CONCURRENCY,
+    async (item) => {
+      try {
+        const zones = await detectItem(item, presetSpec(index, folderOf(item)));
+        if (zones.length) {
+          item.zones = zones;
+          item.presetIndex = index;
+          if (render) {
+            await renderItem(item);
+          } else {
+            await refreshProcessed(item);
+          }
         } else {
-          await refreshProcessed(item);
+          failed++;
         }
-      } else {
+      } catch (e) {
+        if (item.status === "processing") {
+          fail(item, "Traitement impossible", e);
+          item.status = "error";
+        } else {
+          fail(item, "Detection impossible", e);
+        }
         failed++;
       }
-    } catch (e) {
-      if (item.status === "processing") {
-        fail(item, "Traitement impossible", e);
-        item.status = "error";
-      } else {
-        fail(item, "Detection impossible", e);
-      }
-      failed++;
-    }
-    gallery.applyDone++;
-  });
+    },
+    () => gallery.applyDone++,
+  );
+  if (!kept) return 0;
   recordZones(before);
   gallery.applying = false;
   return failed;
@@ -599,6 +667,7 @@ export async function openProject(path: string): Promise<void> {
     const data = JSON.parse(
       new TextDecoder().decode(new Uint8Array(buf)),
     ) as ProjectFile;
+    abandonTasks();
     gallery.folder = data.folder;
     gallery.projectPath = path;
     const legacy = (data.version ?? 1) < 2;
@@ -676,27 +745,32 @@ export async function exportAll(
   // Full-resolution renders hold several full-size buffers each, so fewer run
   // at once; the copies are cheap.
   const limit = fullRes ? Math.max(2, CONCURRENCY >> 1) : CONCURRENCY;
-  await mapLimit(todo, limit, async (item) => {
-    try {
-      const count = Math.max(1, item.zones?.length ?? 0);
-      const paths = await Promise.all(
-        Array.from({ length: count }, (_, z) => join(outDir, ...outSegments(item, z))),
-      );
-      if (fullRes) {
-        await exportImageToFiles(item, paths);
-      } else {
-        // processItem returns the working-resolution cache path, rendering it
-        // on a miss; we then just copy that file to the export folder.
-        for (let z = 0; z < count; z++) {
-          await copyFile(await processItem(item, folderOf(item), z), paths[z]);
+  const kept = await runBatch(
+    todo,
+    limit,
+    async (item) => {
+      try {
+        const count = Math.max(1, item.zones?.length ?? 0);
+        const paths = await Promise.all(
+          Array.from({ length: count }, (_, z) => join(outDir, ...outSegments(item, z))),
+        );
+        if (fullRes) {
+          await exportImageToFiles(item, paths);
+        } else {
+          // processItem returns the working-resolution cache path, rendering it
+          // on a miss; we then just copy that file to the export folder.
+          for (let z = 0; z < count; z++) {
+            await copyFile(await processItem(item, folderOf(item), z), paths[z]);
+          }
         }
+        exported.push(item);
+      } catch (e) {
+        fail(item, "Echec de l'export", e);
       }
-      exported.push(item);
-    } catch (e) {
-      fail(item, "Echec de l'export", e);
-    }
-    gallery.exportDone++;
-  });
+    },
+    () => gallery.exportDone++,
+  );
+  if (!kept) return;
   try {
     if (withBoxes && exported.length) {
       const order = new Map(todo.map((item, i) => [item.id, i]));
